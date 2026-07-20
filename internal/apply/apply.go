@@ -679,7 +679,13 @@ func probePublicRoute(ctx context.Context, publicIP, domain string, route config
 		TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12, ServerName: domain},
 		DisableKeepAlives: true,
 	}
-	client := &http.Client{Transport: transport, Timeout: 10 * time.Second}
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+domain+route.Health.Path, nil)
 	if err != nil {
 		return err

@@ -4,8 +4,11 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"encoding/base64"
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -50,13 +53,57 @@ func TestParseSnapshotRejectsUnexpectedDomain(t *testing.T) {
 }
 
 func TestDiscoveryScriptFiltersCNAMEsFromAddressAnswers(t *testing.T) {
-	for _, required := range []string{`+short SOA`, `NF >= 7`, `$4 == "A"`, `$4 == "AAAA"`, "+noall +answer"} {
+	for _, required := range []string{`+short SOA "$zone"`, `zone=${zone#*.}`, `NF >= 7`, `$4 == "A"`, `$4 == "AAAA"`, "+noall +answer"} {
 		if !strings.Contains(discoveryScript, required) {
 			t.Fatalf("discovery script is missing %q", required)
 		}
 	}
+	if strings.Contains(discoveryScript, `+short SOA "$domain"`) {
+		t.Fatal("discovery script still requires an SOA record on the complete route domain")
+	}
 	if strings.Contains(discoveryScript, "+short A \"$domain\"") {
 		t.Fatal("discovery script still treats CNAME text as an A address")
+	}
+}
+
+func TestDiscoveryScriptFindsParentSOAForSubdomain(t *testing.T) {
+	directory := t.TempDir()
+	digPath := filepath.Join(directory, "dig")
+	digScript := `#!/bin/sh
+case "$*" in
+  *"+short SOA argocd.monshunter.xyz")
+    ;;
+  *"+short SOA monshunter.xyz")
+    echo "ns43.domaincontrol.com. dns.jomax.net. 1 28800 7200 604800 600"
+    ;;
+  *"@ns43.domaincontrol.com."*" A argocd.monshunter.xyz")
+    echo "argocd.monshunter.xyz. 600 IN A 8.210.253.206"
+    ;;
+  *" A argocd.monshunter.xyz")
+    echo "argocd.monshunter.xyz. 600 IN A 8.210.253.206"
+    ;;
+esac
+`
+	if err := os.WriteFile(digPath, []byte(digScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	encode := func(value string) string {
+		return base64.StdEncoding.EncodeToString([]byte(value))
+	}
+	command := exec.Command("/bin/sh", "-s", "--", encode("7000"), encode("argocd.monshunter.xyz"))
+	command.Env = append(os.Environ(), "PATH="+directory+":"+os.Getenv("PATH"))
+	command.Stdin = strings.NewReader(discoveryScript)
+	output, err := command.CombinedOutput()
+	if err != nil {
+		t.Fatalf("run discovery script: %v: %s", err, output)
+	}
+	snapshot, err := parseSnapshot(string(output), []string{"argocd.monshunter.xyz"})
+	if err != nil {
+		t.Fatalf("parseSnapshot() error = %v", err)
+	}
+	dns := snapshot.DNS["argocd.monshunter.xyz"]
+	if dns.Nameserver != "ns43.domaincontrol.com" || len(dns.AuthoritativeA) != 1 || dns.AuthoritativeA[0] != "8.210.253.206" {
+		t.Fatalf("unexpected DNS snapshot: %#v", dns)
 	}
 }
 

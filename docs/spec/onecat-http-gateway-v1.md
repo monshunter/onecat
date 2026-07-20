@@ -5,9 +5,9 @@
 - 状态：已确认
 - 实施状态：`v0.2.0` resource lifecycle 已实现并通过当前目标环境验收
 - 适用版本：OneCat V1.1
-- 最后确认日期：2026-07-20
+- 最后确认日期：2026-07-21
 
-本 Spec 定义 OneCat V1.1 的当前行为和验收边界。基础链路证据见 `docs/evidence/onecat-v0.1.0-e2e-2026-07-20.md`，resource lifecycle 证据见 `docs/evidence/onecat-v0.2.0-resource-lifecycle-e2e-2026-07-20.md`；超出本节支持矩阵的能力不因代码结构可扩展而视为已交付。
+本 Spec 定义 OneCat V1.1 的当前行为和验收边界。基础链路证据见 `docs/evidence/onecat-v0.1.0-e2e-2026-07-20.md`，resource lifecycle 证据见 `docs/evidence/onecat-v0.2.0-resource-lifecycle-e2e-2026-07-20.md`，生产多域名证据见 `docs/evidence/onecat-v0.2.0-multi-domain-e2e-2026-07-21.md`；超出本节支持矩阵的能力不因代码结构可扩展而视为已交付。
 
 ## 2. 目标
 
@@ -268,7 +268,7 @@ routes:
 | `origin.host` | 是 | V1 只接受 `127.0.0.1` 或 `localhost` |
 | `origin.port` | 是 | macOS 本地 HTTP 服务端口，范围 1-65535 |
 | `health.path` | 否 | 默认 `/`，必须以 `/` 开头 |
-| `health.success_statuses` | 否 | 默认接受 200-399；可显式收窄 |
+| `health.success_statuses` | 否 | 默认接受 200-399；可显式收窄；判断声明 path 的第一跳响应状态 |
 
 约束：
 
@@ -276,6 +276,7 @@ routes:
 - domain 在整个 manifest 中只能归属一条 route。
 - route 引用的 gateway 必须存在。
 - V1 origin scheme 固定为 HTTP，不暴露可配置字段。
+- origin、tunnel 和公网 HTTPS 健康检查不得跟随应用重定向，三层必须以同一个第一跳状态解释 `success_statuses`。
 - 公网 TLS 和 HTTP 到 HTTPS 跳转固定启用，不暴露开关。
 
 ## 7. 本地状态和敏感信息
@@ -397,7 +398,7 @@ onecat logs -f onecat.yaml route/monshunter-web
 8. 验证 macOS 本地 origin 健康检查。
 9. 检查云服务器 OS、CPU、权限和必要端口占用。
 
-route DNS 检查应以云服务器侧看到的权威 DNS 当前结果为主，并可辅以云服务器侧公共递归解析结果。不得使用 macOS 系统 resolver 返回的 fake IP 判断公网 DNS 是否正确。DNS 未就绪时不得把对应域名加载进 Caddy，以避免消耗生产 ACME 失败额度。
+route DNS 检查应以云服务器侧看到的权威 DNS 当前结果为主，并可辅以云服务器侧公共递归解析结果。普通子域名不要求自身存在 SOA；OneCat 必须从完整 route domain 逐级向父域查找最近的 SOA zone，再向其权威服务器查询完整 route domain 的 A/AAAA。不得使用 macOS 系统 resolver 返回的 fake IP 判断公网 DNS 是否正确。DNS 未就绪时不得把对应域名加载进 Caddy，以避免消耗生产 ACME 失败额度。
 
 ### 9.3 阶段 C：云端基础设施
 
@@ -443,7 +444,7 @@ curl --fail-with-body \
   http://127.0.0.1:8080/
 ```
 
-实际 path 和成功状态由 route health 配置决定。该请求必须穿过 frps、frpc 并到达 macOS origin。代码级检查、端口监听或 frpc 日志不能代替这项证据。
+实际 path 和第一跳成功状态由 route health 配置决定，应用重定向不得被自动跟随。该请求必须穿过 frps、frpc 并到达 macOS origin。代码级检查、端口监听或 frpc 日志不能代替这项证据。
 
 ### 9.6 阶段 F：Caddy 和公网 TLS
 
@@ -693,6 +694,7 @@ Result: READY
 - 使用显式 gateway 公网 IP 和禁用应用层 proxy 的方式执行 HTTP 请求，保留目标 Host 并确认跳转到 HTTPS。
 - 使用 `--resolve + --noproxy` 通过 gateway 公网 IP 完成受信任 TLS 握手并访问本地服务，同时保留真实域名 SNI 和 Host。
 - 验证证书 SAN、信任链和有效期。
+- 同一 gateway 至少以三个不同 route domain 映射不同本地端口，逐域名比对 origin/public 第一跳状态、Location 和响应体。
 - 使用同样的直连 IP、真实域名 SNI/Host 和禁用应用层 proxy 方式，对真实 WebSocket 和 SSE 测试服务验证长连接链路。
 - 停止 frpc 后观察公网失败，再恢复 frpc 并证明自动恢复。
 - 切换本地 origin 端口后重新 apply，证明只更新本地 frpc，远端 Caddy/frps 不发生无关重启；LaunchAgent 切换失败时恢复旧 frpc 配置和进程。

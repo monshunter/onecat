@@ -121,7 +121,16 @@ for encoded_domain in "$@"; do
     continue
   fi
 
-  ns=$(dig +time=3 +tries=1 +short SOA "$domain" 2>/dev/null | awk 'NF >= 7 { print $1; exit }' || true)
+  zone=$domain
+  ns=
+  while [ -n "$zone" ]; do
+    ns=$(dig +time=3 +tries=1 +short SOA "$zone" 2>/dev/null | awk 'NF >= 7 { print $1; exit }' || true)
+    [ -z "$ns" ] || break
+    case "$zone" in
+      *.*) zone=${zone#*.} ;;
+      *) break ;;
+    esac
+  done
   recursive_a=$(dig +time=3 +tries=1 +noall +answer A "$domain" 2>/dev/null | awk '$4 == "A" { print $5 }' | sort -u | join_lines || true)
   recursive_aaaa=$(dig +time=3 +tries=1 +noall +answer AAAA "$domain" 2>/dev/null | awk '$4 == "AAAA" { print $5 }' | sort -u | join_lines || true)
   authoritative_a=

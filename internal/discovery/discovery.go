@@ -70,6 +70,9 @@ func New(remoteDiscoverer RemoteDiscoverer) *Inspector {
 		HTTPClient: &http.Client{
 			Transport: transport,
 			Timeout:   5 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		},
 		LookupHost: net.DefaultResolver.LookupHost,
 		Now:        time.Now,

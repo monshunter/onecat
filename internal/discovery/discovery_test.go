@@ -84,6 +84,34 @@ func TestInspectReportsPreInstallStateWithoutChangingIt(t *testing.T) {
 	}
 }
 
+func TestOriginConditionChecksRedirectStatusWithoutFollowingIt(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == "/" {
+			http.Redirect(writer, request, "/login", http.StatusFound)
+			return
+		}
+		writer.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	host, portText, err := net.SplitHostPort(server.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("SplitHostPort() error = %v", err)
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil {
+		t.Fatalf("Atoi() error = %v", err)
+	}
+
+	inspector := New(fakeRemote{})
+	item := inspector.originCondition(config.Route{
+		Origin: config.Origin{Host: host, Port: port},
+		Health: config.Health{Path: "/", SuccessStatuses: []int{http.StatusFound}},
+	}, time.Now())
+	if item.Status != StatusTrue || item.Reason != "ProbeSucceeded" {
+		t.Fatalf("OriginReady = (%s, %s), want (True, ProbeSucceeded): %s", item.Status, item.Reason, item.Message)
+	}
+}
+
 func TestControlConditionRejectsAliasResolvingElsewhere(t *testing.T) {
 	inspector := New(fakeRemote{})
 	inspector.LookupHost = func(context.Context, string) ([]string, error) {

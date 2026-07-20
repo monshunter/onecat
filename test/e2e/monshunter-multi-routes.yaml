@@ -1,0 +1,63 @@
+apiVersion: onecat.dev/v1alpha1
+kind: Route
+metadata:
+  name: monshunter-web
+spec:
+  gateway: monshunter-edge
+  domains:
+    - monshunter.xyz
+  origin:
+    host: 127.0.0.1
+    port: 8080
+  health:
+    path: /
+    success_statuses:
+      - 200
+---
+apiVersion: onecat.dev/v1alpha1
+kind: Route
+metadata:
+  name: monshunter-argocd
+spec:
+  gateway: monshunter-edge
+  domains:
+    - argocd.monshunter.xyz
+  origin:
+    host: 127.0.0.1
+    port: 8083
+  health:
+    path: /
+    success_statuses:
+      - 200
+---
+apiVersion: onecat.dev/v1alpha1
+kind: Route
+metadata:
+  name: monshunter-ferry
+spec:
+  gateway: monshunter-edge
+  domains:
+    - ferry.monshunter.xyz
+  origin:
+    host: 127.0.0.1
+    port: 8080
+  health:
+    path: /
+    success_statuses:
+      - 200
+---
+apiVersion: onecat.dev/v1alpha1
+kind: Route
+metadata:
+  name: monshunter-code
+spec:
+  gateway: monshunter-edge
+  domains:
+    - code.monshunter.xyz
+  origin:
+    host: 127.0.0.1
+    port: 8929
+  health:
+    path: /
+    success_statuses:
+      - 302

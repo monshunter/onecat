@@ -5,7 +5,7 @@
 - 状态：V1.1 resource lifecycle 已实现并通过真实环境验收
 - 对应 Spec：`docs/spec/onecat-http-gateway-v1.md`
 - 目标资源：独立 `Gateway`/`Route` resource document；兼容原聚合 manifest
-- 计划日期：2026-07-20
+- 计划日期：2026-07-21
 
 本计划记录已确认 Spec 的 Go CLI 实施顺序和完成结果。真实执行已经遵循先实现 `diff`、严格校验、owner 检查和候选配置验证，再进入云端写入的顺序；验收证据见 `docs/evidence/onecat-v0.1.0-e2e-2026-07-20.md`。
 
@@ -280,6 +280,23 @@ origin 更新、frpc 自动恢复、服务器重启恢复和配置漂移修复�
 
 真实环境使用同一 gateway 上的 `monshunter.xyz -> 127.0.0.1:8080` 和 `www.monshunter.xyz -> 127.0.0.1:8083` 完成新增、双 route Ready、局部 apply 保留未声明 route、显式删除和原 route 持续可用验收。测试 route 最终已删除；`ttyysoso.shop` 因用户确认域名丢失，只保留 DNS 缺失时零修改的 fail-closed 证据。
 
+### M8：生产多子域名闭环（已完成）
+
+交付：
+
+- 普通子域名的权威 zone discovery：从完整 route domain 逐级向父域查找最近 SOA，再查询完整主机名的 A/AAAA。
+- origin、tunnel 和公网 HTTPS 对 `success_statuses` 采用一致的第一跳状态语义，不跟随应用重定向。
+- 四个独立 Route document 的真实 E2E fixture：`test/e2e/monshunter-multi-routes.yaml`。
+
+真实环境在同一 `monshunter-edge` 上长期保留：
+
+- `monshunter.xyz -> 127.0.0.1:8080`
+- `argocd.monshunter.xyz -> 127.0.0.1:8083`
+- `ferry.monshunter.xyz -> 127.0.0.1:8080`
+- `code.monshunter.xyz -> 127.0.0.1:8929`
+
+四条 route 的 DNS、origin、tunnel、TLS、HTTPS 和 Ready condition 均为 `True`；逐 route 的 origin/public 响应体 SHA-256 一致。route-only apply 保持远端 frps PID、Caddy PID 和 frps 配置不变，重复 apply 为零变更。完整证据见 `docs/evidence/onecat-v0.2.0-multi-domain-e2e-2026-07-21.md`。
+
 ## 7. 执行图与回滚
 
 ```text
@@ -337,4 +354,4 @@ parse -> validate -> discover -> diff
 
 ## 10. 实施结论
 
-M0-M7 已完成。当前 managed resource set 最终只包含 `monshunter-web -> 127.0.0.1:8080`；显式删除测试 route 后，远端 frps/Caddy PID、frps 配置和原域名证书指纹保持不变，重复 apply 为零变更，所有保留 route 的 live condition 为 `True`。gateway delete 的真实服务器破坏性演练和 from-zero rebuild 仍需独立临时服务器，不得在当前生产 gateway 上伪造 PASS。
+M0-M8 已完成。当前 managed resource set 包含四条生产 route：`monshunter-web`、`monshunter-argocd`、`monshunter-ferry` 和 `monshunter-code`；它们的 live condition 均为 `True`，远端共享 frps/Caddy 进程在 route-only apply 中未重启，重复 apply 为零变更。gateway delete 的真实服务器破坏性演练和 from-zero rebuild 仍需独立临时服务器，不得在当前生产 gateway 上伪造 PASS。

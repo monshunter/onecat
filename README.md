@@ -16,10 +16,11 @@ onecat delete -f route-web.yaml
 - 云服务器：Ubuntu x86_64、systemd、root 或免交互 sudo SSH 用户。
 - 公网协议：HTTP 自动跳转 HTTPS；支持普通 HTTP、WebSocket 和 SSE。
 - 控制链路：frpc 直接连接声明的公网 IP，可选本机 `/etc/hosts` 别名；不使用 route domain 或应用层代理。
-- DNS：用户自行维护 A/AAAA；OneCat 从云服务器网络验证权威记录，不使用 macOS 代理 fake-IP 结果。
+- DNS：用户自行维护 A/AAAA；OneCat 从云服务器网络向上发现 route domain 所属权威 zone 并验证记录，不使用 macOS 代理 fake-IP 结果。
 - TLS：Caddy 管理公网证书；OneCat 管理 frps 内部 CA、服务证书和自动轮换。
 - 资源：一台 gateway 可以独立安装并承载多条 route；局部 apply 不会删除输入文件中未声明的既有资源。
 - 删除：支持显式删除 route；gateway 有 route 时默认拒绝删除，必须显式 `--cascade`。
+- 健康检查：`success_statuses` 判断声明 path 的第一跳响应，不跟随应用自身的重定向。
 
 V1 不支持公开的非 HTTP TCP/UDP 服务，也不会修改 DNS、`/etc/hosts`、SSH key、`known_hosts` 或云安全组。
 普通 `apply` 和文件缺项都不会触发隐式删除，也不提供 `--prune`。
@@ -184,3 +185,4 @@ curl --fail-with-body \
 
 本次 `v0.1.0` 的真实环境验收记录见 [E2E evidence](docs/evidence/onecat-v0.1.0-e2e-2026-07-20.md)。
 独立资源、多 route、显式 route delete 和无隐式删除的验收记录见 [resource lifecycle E2E evidence](docs/evidence/onecat-v0.2.0-resource-lifecycle-e2e-2026-07-20.md)。
+四个生产域名共享同一 gateway 的闭环验收记录见 [multi-domain E2E evidence](docs/evidence/onecat-v0.2.0-multi-domain-e2e-2026-07-21.md)。
