@@ -38,6 +38,30 @@ func TestValidatePreflightRejectsWrongControlAliasBeforeMutation(t *testing.T) {
 	}
 }
 
+func TestPlanRemoteChangesSeparatesRouteConfigFromGatewayInfrastructure(t *testing.T) {
+	expected := map[string]string{
+		"caddy_binary": "caddy", "frps_binary": "frps", "caddy_config": "new-routes", "frps_config": "frps-config",
+		"caddy_unit": "caddy-unit", "frps_unit": "frps-unit", "frp_token": "token", "ca_certificate": "ca",
+		"frps_certificate": "certificate", "frps_key": "key",
+	}
+	snapshot := remote.Snapshot{
+		OneCatOwned: true, GatewayID: "edge-a", CaddyActive: true, FRPSActive: true,
+		Hashes: map[string]string{
+			"caddy_binary": "caddy", "frps_binary": "frps", "caddy_config": "old-routes", "frps_config": "frps-config",
+			"caddy_unit": "caddy-unit", "frps_unit": "frps-unit", "frp_token": "token", "ca_certificate": "ca",
+			"frps_certificate": "certificate", "frps_key": "key",
+		},
+	}
+
+	plan := planRemoteChanges(snapshot, expected, false)
+	if plan.Gateway {
+		t.Fatal("route-only Caddyfile change unexpectedly requires gateway infrastructure reconciliation")
+	}
+	if !plan.Routes {
+		t.Fatal("route-only Caddyfile change was not detected")
+	}
+}
+
 func preflightManifest() *config.Manifest {
 	return &config.Manifest{
 		Version: 1,

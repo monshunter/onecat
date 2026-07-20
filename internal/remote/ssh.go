@@ -121,14 +121,14 @@ for encoded_domain in "$@"; do
     continue
   fi
 
-  ns=$(dig +time=3 +tries=1 +short NS "$domain" 2>/dev/null | sort -u | head -n 1 || true)
-  recursive_a=$(dig +time=3 +tries=1 +short A "$domain" 2>/dev/null | sort -u | join_lines || true)
-  recursive_aaaa=$(dig +time=3 +tries=1 +short AAAA "$domain" 2>/dev/null | sort -u | join_lines || true)
+  ns=$(dig +time=3 +tries=1 +short SOA "$domain" 2>/dev/null | awk 'NF >= 7 { print $1; exit }' || true)
+  recursive_a=$(dig +time=3 +tries=1 +noall +answer A "$domain" 2>/dev/null | awk '$4 == "A" { print $5 }' | sort -u | join_lines || true)
+  recursive_aaaa=$(dig +time=3 +tries=1 +noall +answer AAAA "$domain" 2>/dev/null | awk '$4 == "AAAA" { print $5 }' | sort -u | join_lines || true)
   authoritative_a=
   authoritative_aaaa=
   if [ -n "$ns" ]; then
-    authoritative_a=$(dig +time=3 +tries=1 +short "@$ns" A "$domain" 2>/dev/null | sort -u | join_lines || true)
-    authoritative_aaaa=$(dig +time=3 +tries=1 +short "@$ns" AAAA "$domain" 2>/dev/null | sort -u | join_lines || true)
+    authoritative_a=$(dig +time=3 +tries=1 +noall +answer "@$ns" A "$domain" 2>/dev/null | awk '$4 == "A" { print $5 }' | sort -u | join_lines || true)
+    authoritative_aaaa=$(dig +time=3 +tries=1 +noall +answer "@$ns" AAAA "$domain" 2>/dev/null | awk '$4 == "AAAA" { print $5 }' | sort -u | join_lines || true)
   fi
   printf 'dns\t%s\t%s\t%s\t%s\t%s\t%s\n' \
     "$domain" "$ns" "$authoritative_a" "$authoritative_aaaa" "$recursive_a" "$recursive_aaaa"

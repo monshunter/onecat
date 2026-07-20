@@ -7,8 +7,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"syscall"
 	"time"
+
+	"github.com/monshunter/onecat/internal/config"
 )
 
 type Paths struct {
@@ -34,6 +38,55 @@ type Paths struct {
 	StdoutLog         string
 	StderrLog         string
 	ReconcileLog      string
+}
+
+func LoadManagedManifests(home string) (*config.Manifest, error) {
+	stateDirectory := filepath.Join(home, "Library", "Application Support", "OneCat", "state", "manifests")
+	entries, err := os.ReadDir(stateDirectory)
+	if errors.Is(err, os.ErrNotExist) {
+		return &config.Manifest{Version: config.CurrentVersion, Gateways: map[string]config.Gateway{}, Routes: map[string]config.Route{}}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read managed manifests: %w", err)
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	merged := &config.Manifest{Version: config.CurrentVersion, Gateways: map[string]config.Gateway{}, Routes: map[string]config.Route{}}
+	for _, entry := range entries {
+		if entry.IsDir() || filepath.Ext(entry.Name()) != ".yaml" {
+			continue
+		}
+		gatewayID := strings.TrimSuffix(entry.Name(), ".yaml")
+		manifest, err := config.Load(filepath.Join(stateDirectory, entry.Name()))
+		if err != nil {
+			return nil, fmt.Errorf("load managed gateway %q: %w", gatewayID, err)
+		}
+		if len(manifest.Gateways) != 1 {
+			return nil, fmt.Errorf("managed gateway %q must contain exactly one gateway", gatewayID)
+		}
+		gateway, ok := manifest.Gateways[gatewayID]
+		if !ok {
+			return nil, fmt.Errorf("managed gateway %q contains a different gateway ID", gatewayID)
+		}
+		if _, exists := merged.Gateways[gatewayID]; exists {
+			return nil, fmt.Errorf("duplicate managed gateway %q", gatewayID)
+		}
+		merged.Gateways[gatewayID] = gateway
+		for routeID, route := range manifest.Routes {
+			if route.Gateway != gatewayID {
+				return nil, fmt.Errorf("managed route %q belongs to gateway %q, expected %q", routeID, route.Gateway, gatewayID)
+			}
+			if _, exists := merged.Routes[routeID]; exists {
+				return nil, fmt.Errorf("duplicate managed route %q", routeID)
+			}
+			merged.Routes[routeID] = route
+		}
+	}
+	if len(merged.Gateways) > 0 {
+		if err := merged.Validate(); err != nil {
+			return nil, fmt.Errorf("validate managed resources: %w", err)
+		}
+	}
+	return merged, nil
 }
 
 type lockOwner struct {

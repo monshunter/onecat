@@ -115,6 +115,19 @@ func TestDNSConditionRejectsUnexpectedAAAA(t *testing.T) {
 	}
 }
 
+func TestGatewayWithoutRoutesDoesNotRequirePublicListeners(t *testing.T) {
+	gateway := config.Gateway{Control: config.Control{Port: 7000}}
+	snapshot := remote.Snapshot{
+		OSID: "ubuntu", OSVersion: "24.04", Arch: "x86_64", Systemd: true, OneCatOwned: true,
+		CaddyInstalled: true, FRPSInstalled: true, CaddyActive: true, FRPSActive: true,
+		Listeners: map[int]bool{7000: true, 8080: true},
+	}
+	item := gatewayCondition(gateway, snapshot, nil, false, time.Now())
+	if item.Status != StatusTrue {
+		t.Fatalf("GatewayReady = (%s, %s), want True", item.Status, item.Reason)
+	}
+}
+
 func assertCondition(t *testing.T, conditions []Condition, kind, status, reason string) {
 	t.Helper()
 	for _, item := range conditions {

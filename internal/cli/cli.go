@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -13,6 +14,7 @@ import (
 	applycmd "github.com/monshunter/onecat/internal/apply"
 	"github.com/monshunter/onecat/internal/config"
 	"github.com/monshunter/onecat/internal/discovery"
+	"github.com/monshunter/onecat/internal/localstate"
 	"github.com/monshunter/onecat/internal/remote"
 )
 
@@ -35,25 +37,36 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, version s
 		if code >= 0 {
 			return code
 		}
-		manifest, err := config.Load(path)
+		manifest, resources, _, err := loadDesired(path)
 		if err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
-		fmt.Fprintf(stdout, "manifest valid: %d gateway(s), %d route(s)\n", len(manifest.Gateways), len(manifest.Routes))
+		fmt.Fprintf(stdout, "resources valid: %d declared gateway(s), %d declared route(s); %d composed gateway(s), %d composed route(s)\n",
+			len(resources.Gateways), len(resources.Routes), len(manifest.Gateways), len(manifest.Routes))
 		return 0
 	case "apply":
 		path, timeout, code := parseApplyFlags(args[1:], stderr)
 		if code >= 0 {
 			return code
 		}
-		manifest, err := config.Load(path)
+		manifest, _, touched, err := loadDesired(path)
 		if err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
 		runner := applycmd.New(stdout)
-		if err := runner.Apply(ctx, manifest, timeout); err != nil {
+		if err := runner.Apply(ctx, config.SelectGateways(manifest, touched), timeout); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		return 0
+	case "delete":
+		file, resource, cascade, purge, timeout, code := parseDeleteFlags(args[1:], stderr)
+		if code >= 0 {
+			return code
+		}
+		if err := deleteResources(ctx, file, resource, cascade, purge, timeout, stdout); err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
@@ -63,7 +76,7 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, version s
 		if code >= 0 {
 			return code
 		}
-		manifest, err := config.Load(path)
+		manifest, _, _, err := loadDesired(path)
 		if err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
@@ -90,7 +103,7 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, version s
 		if code >= 0 {
 			return code
 		}
-		manifest, err := config.Load(path)
+		manifest, _, _, err := loadDesired(path)
 		if err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
@@ -124,7 +137,7 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, version s
 		if code >= 0 {
 			return code
 		}
-		manifest, err := config.Load(path)
+		manifest, _, _, err := loadDesired(path)
 		if err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
@@ -142,6 +155,30 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, version s
 		writeUsage(stderr)
 		return 2
 	}
+}
+
+func loadDesired(path string) (*config.Manifest, *config.Resources, []string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("resolve home directory: %w", err)
+	}
+	return loadDesiredForHome(path, home)
+}
+
+func loadDesiredForHome(path, home string) (*config.Manifest, *config.Resources, []string, error) {
+	resources, err := config.LoadResources(path)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	current, err := localstate.LoadManagedManifests(home)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	manifest, touched, err := config.MergeResources(current, resources)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return manifest, resources, touched, nil
 }
 
 func parseStatusFlags(args []string, stderr io.Writer) (string, string, bool, time.Duration, int) {
@@ -287,6 +324,126 @@ func parseApplyFlags(args []string, stderr io.Writer) (string, time.Duration, in
 		return "", 0, 2
 	}
 	return path, timeout, -1
+}
+
+func parseDeleteFlags(args []string, stderr io.Writer) (string, string, bool, bool, time.Duration, int) {
+	flags := flag.NewFlagSet("delete", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	var file string
+	var cascade bool
+	var purge bool
+	var timeout time.Duration
+	flags.StringVar(&file, "f", "", "resource file")
+	flags.StringVar(&file, "file", "", "resource file")
+	flags.BoolVar(&cascade, "cascade", false, "delete routes owned by a gateway")
+	flags.BoolVar(&purge, "purge", false, "also delete retained gateway identity and certificate state")
+	flags.DurationVar(&timeout, "timeout", 5*time.Minute, "maximum delete duration")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return "", "", false, false, 0, 0
+		}
+		return "", "", false, false, 0, 2
+	}
+	if timeout <= 0 {
+		fmt.Fprintln(stderr, "delete timeout must be positive")
+		return "", "", false, false, 0, 2
+	}
+	if file != "" && flags.NArg() != 0 {
+		fmt.Fprintln(stderr, "delete accepts either -f FILE or one resource, not both")
+		return "", "", false, false, 0, 2
+	}
+	if file == "" && flags.NArg() != 1 {
+		fmt.Fprintln(stderr, "delete requires -f FILE or exactly one route/<id> or gateway/<id>")
+		return "", "", false, false, 0, 2
+	}
+	resource := ""
+	if flags.NArg() == 1 {
+		resource = flags.Arg(0)
+		if _, err := parseResourceRef(resource); err != nil {
+			fmt.Fprintln(stderr, err)
+			return "", "", false, false, 0, 2
+		}
+	}
+	return file, resource, cascade, purge, timeout, -1
+}
+
+func deleteResources(ctx context.Context, file, resource string, cascade, purge bool, timeout time.Duration, output io.Writer) error {
+	var refs []config.ResourceRef
+	if file != "" {
+		resources, err := config.LoadResources(file)
+		if err != nil {
+			return err
+		}
+		refs = resources.Refs()
+	} else {
+		ref, err := parseResourceRef(resource)
+		if err != nil {
+			return err
+		}
+		refs = []config.ResourceRef{ref}
+	}
+	hasGateway := false
+	for _, ref := range refs {
+		if ref.Kind == "Gateway" {
+			hasGateway = true
+		}
+	}
+	if purge && !hasGateway {
+		return errors.New("--purge requires deleting a Gateway")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return fmt.Errorf("resolve home directory: %w", err)
+	}
+	current, err := localstate.LoadManagedManifests(home)
+	if err != nil {
+		return err
+	}
+	remaining, touched, err := config.RemoveResources(current, refs, cascade)
+	if err != nil {
+		return err
+	}
+	runner := applycmd.New(output)
+	var reconcileGatewayIDs []string
+	var deleteGatewayIDs []string
+	for _, gatewayID := range touched {
+		if _, remains := remaining.Gateways[gatewayID]; remains {
+			reconcileGatewayIDs = append(reconcileGatewayIDs, gatewayID)
+		} else if _, existed := current.Gateways[gatewayID]; existed {
+			deleteGatewayIDs = append(deleteGatewayIDs, gatewayID)
+		}
+	}
+	if len(reconcileGatewayIDs) > 0 {
+		if err := runner.Apply(ctx, config.SelectGateways(remaining, reconcileGatewayIDs), timeout); err != nil {
+			return err
+		}
+	}
+	for _, gatewayID := range deleteGatewayIDs {
+		if err := runner.DeleteGateway(ctx, gatewayID, current.Gateways[gatewayID], timeout, purge); err != nil {
+			return fmt.Errorf("delete gateway/%s: %w", gatewayID, err)
+		}
+	}
+	for _, routeID := range current.RouteIDs() {
+		if _, remains := remaining.Routes[routeID]; !remains {
+			fmt.Fprintf(output, "route/%s                 deleted\n", routeID)
+		}
+	}
+	return nil
+}
+
+func parseResourceRef(value string) (config.ResourceRef, error) {
+	parts := strings.Split(value, "/")
+	if len(parts) != 2 || parts[1] == "" {
+		return config.ResourceRef{}, fmt.Errorf("invalid resource %q; expected route/<id> or gateway/<id>", value)
+	}
+	switch parts[0] {
+	case "route":
+		return config.ResourceRef{Kind: "Route", Name: parts[1]}, nil
+	case "gateway":
+		return config.ResourceRef{Kind: "Gateway", Name: parts[1]}, nil
+	default:
+		return config.ResourceRef{}, fmt.Errorf("invalid resource %q; expected route/<id> or gateway/<id>", value)
+	}
 }
 
 func parseManifestFlags(command string, args []string, stderr io.Writer) (string, int) {
@@ -435,6 +592,7 @@ func writeUsage(output io.Writer) {
 	fmt.Fprintln(output, "  validate -f FILE    strictly validate a manifest")
 	fmt.Fprintln(output, "  diff -f FILE        discover live state and show planned changes")
 	fmt.Fprintln(output, "  apply -f FILE       create or update declared gateways and routes")
+	fmt.Fprintln(output, "  delete RESOURCE     explicitly delete a managed route or gateway")
 	fmt.Fprintln(output, "  status -f FILE      show or watch current read-only conditions")
 	fmt.Fprintln(output, "  logs RESOURCE       show recent gateway or route logs")
 }

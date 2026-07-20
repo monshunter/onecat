@@ -43,6 +43,28 @@ func TestLaunchAgentsHaveExpectedLifecycle(t *testing.T) {
 	assertContains(t, reconcile, "dev.onecat.reconcile.monshunter-edge", "<key>RunAtLoad</key>\n  <false/>", "<key>StartInterval</key>", "<integer>86400</integer>")
 }
 
+func TestRenderOneGatewayWithMultipleRoutesAndDomains(t *testing.T) {
+	manifest := testManifest()
+	manifest.Routes["second-web"] = config.Route{
+		Gateway: "monshunter-edge",
+		Domains: []string{"second.example.com", "www.second.example.com"},
+		Origin:  config.Origin{Host: "127.0.0.1", Port: 8083},
+		Health:  config.Health{Path: "/", SuccessStatuses: []int{200}},
+	}
+	paths := localstate.ForHome("/Users/test", "monshunter-edge")
+
+	frpc := string(FRPC(manifest, "monshunter-edge", paths))
+	caddy := string(Caddyfile(manifest, "monshunter-edge"))
+	assertContains(t, frpc,
+		`name = "monshunter-web"`,
+		`localPort = 8080`,
+		`name = "second-web"`,
+		`localPort = 8083`,
+		`customDomains = ["second.example.com", "www.second.example.com"]`,
+	)
+	assertContains(t, caddy, "monshunter.xyz {", "second.example.com, www.second.example.com {")
+}
+
 func testManifest() *config.Manifest {
 	return &config.Manifest{
 		Version: 1,

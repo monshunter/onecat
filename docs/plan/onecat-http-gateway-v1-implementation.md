@@ -2,9 +2,9 @@
 
 ## 1. 状态与边界
 
-- 状态：V1.0 已实现并通过真实环境验收
+- 状态：V1.1 resource lifecycle 已实现并通过真实环境验收
 - 对应 Spec：`docs/spec/onecat-http-gateway-v1.md`
-- 目标 manifest：`onecat.yaml`
+- 目标资源：独立 `Gateway`/`Route` resource document；兼容原聚合 manifest
 - 计划日期：2026-07-20
 
 本计划记录已确认 Spec 的 Go CLI 实施顺序和完成结果。真实执行已经遵循先实现 `diff`、严格校验、owner 检查和候选配置验证，再进入云端写入的顺序；验收证据见 `docs/evidence/onecat-v0.1.0-e2e-2026-07-20.md`。
@@ -28,7 +28,7 @@
 
 ### 2.3 配置
 
-- `onecat.yaml` 是人工期望状态 owner。
+- Gateway/Route resource 文件是人工期望状态 owner；每个 gateway 的 managed manifest 保存最近一次成功组合结果，供局部 apply 和 reconcile 使用。
 - Go typed struct 是运行时解析模型，YAML decoder 必须启用 unknown-field failure。
 - 语法校验后执行独立语义校验：资源 ID、引用、域名、端口、IP、特殊用途地址、重复 route 和 owner。
 - 不引入 Viper 或第二套自动 merge 配置。
@@ -251,7 +251,7 @@ Go module path 已确认为 `github.com/monshunter/onecat`。当前仓库仍未�
 4. HTTPS 到 `127.0.0.1:8080` 的完整链路。
 5. WebSocket、SSE 测试。
 
-### M6：更新与恢复（已完成），自动删除（推迟）
+### M6：更新与恢复（V1.0 已完成），隐式自动删除（永久不支持）
 
 交付：
 
@@ -260,12 +260,25 @@ Go module path 已确认为 `github.com/monshunter/onecat`。当前仓库仍未�
 - apply 中断后继续收敛。
 - 内部 PKI 无人值守轮换。
 
-推迟：
+V1.0 当时推迟：
 
-- 自动删除。
+- 显式删除资源。
 - 短期服务器 from-zero 破坏性重建演练。
 
-origin 更新、frpc 自动恢复、服务器重启恢复和配置漂移修复已经通过真实链路验证；内部 PKI 轮换已经通过可控时间的组件测试。自动删除与全新服务器破坏性演练不属于 V1.0 发布门禁；删除和凭证轮换不得由 manifest 缺项隐式触发。
+origin 更新、frpc 自动恢复、服务器重启恢复和配置漂移修复已经通过真实链路验证；内部 PKI 轮换已经通过可控时间的组件测试。显式删除后来由 M7 交付；manifest 缺项触发隐式删除仍永久不支持。全新服务器破坏性演练不属于当前发布门禁。
+
+### M7：独立资源与显式删除（已完成）
+
+交付：
+
+- `Gateway`/`Route` resource document 和多 YAML document strict decode。
+- `apply -f` upsert：与 managed resource set 组合，输入缺项不再隐式删除。
+- `delete -f`、`delete route/<id>`、gateway `--cascade`/`--purge` contract。
+- gateway 基础设施与 route 配置 change plan 分离；route-only 变更不重启远端 frps。
+- Caddy route 发布后的公网失败回滚，以及删除最后一条 route 时的无公网 listener 状态。
+- CNAME route 的权威 DNS A/AAAA 过滤。
+
+真实环境使用同一 gateway 上的 `monshunter.xyz -> 127.0.0.1:8080` 和 `www.monshunter.xyz -> 127.0.0.1:8083` 完成新增、双 route Ready、局部 apply 保留未声明 route、显式删除和原 route 持续可用验收。测试 route 最终已删除；`ttyysoso.shop` 因用户确认域名丢失，只保留 DNS 缺失时零修改的 fail-closed 证据。
 
 ## 7. 执行图与回滚
 
@@ -324,4 +337,4 @@ parse -> validate -> discover -> diff
 
 ## 10. 实施结论
 
-M0-M5 和 M6 的非破坏性更新、恢复范围已经完成。当前 `onecat.yaml` 已恢复到 `127.0.0.1:8080`，第二次 apply 为零变更，所有 live condition 为 `True`。下一版本如要增加自动删除、更多平台或 ACME 故障注入，必须分别更新 Spec 和测试环境，不能把这些能力混入普通 apply。
+M0-M7 已完成。当前 managed resource set 最终只包含 `monshunter-web -> 127.0.0.1:8080`；显式删除测试 route 后，远端 frps/Caddy PID、frps 配置和原域名证书指纹保持不变，重复 apply 为零变更，所有保留 route 的 live condition 为 `True`。gateway delete 的真实服务器破坏性演练和 from-zero rebuild 仍需独立临时服务器，不得在当前生产 gateway 上伪造 PASS。

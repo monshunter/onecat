@@ -157,6 +157,114 @@ func TestMarshalGatewayProducesIndependentReloadableManifest(t *testing.T) {
 	}
 }
 
+func TestLoadResourcesSupportsIndependentGatewayAndRoutes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "resources.yaml")
+	content := `apiVersion: onecat.dev/v1alpha1
+kind: Gateway
+metadata:
+  name: edge-a
+spec:
+  ssh:
+    host: 8.210.253.206
+    user: root
+  control: {}
+  public:
+    ipv4: 8.210.253.206
+  platform: debian-systemd
+---
+apiVersion: onecat.dev/v1alpha1
+kind: Route
+metadata:
+  name: web
+spec:
+  gateway: edge-a
+  domains:
+    - monshunter.xyz
+  origin:
+    host: 127.0.0.1
+    port: 8080
+---
+apiVersion: onecat.dev/v1alpha1
+kind: Route
+metadata:
+  name: second-web
+spec:
+  gateway: edge-a
+  domains:
+    - second.example.com
+  origin:
+    host: 127.0.0.1
+    port: 8083
+`
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resources, err := LoadResources(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resources.Gateways) != 1 || len(resources.Routes) != 2 {
+		t.Fatalf("unexpected resources: %#v", resources)
+	}
+	if resources.Routes["second-web"].Origin.Port != 8083 {
+		t.Fatalf("second route = %#v", resources.Routes["second-web"])
+	}
+}
+
+func TestMergeResourcesPreservesUnspecifiedRoutes(t *testing.T) {
+	current := &Manifest{
+		Version:  1,
+		Gateways: map[string]Gateway{"edge-a": validGateway()},
+		Routes: map[string]Route{
+			"web": validRoute("edge-a", "monshunter.xyz"),
+		},
+	}
+	overlay := &Resources{
+		Gateways: map[string]Gateway{},
+		Routes: map[string]Route{
+			"second-web": validRoute("edge-a", "second.example.com"),
+		},
+	}
+
+	merged, touched, err := MergeResources(current, overlay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(merged.Routes) != 2 || merged.Routes["web"].Domains[0] != "monshunter.xyz" {
+		t.Fatalf("merge removed an unspecified route: %#v", merged.Routes)
+	}
+	if len(touched) != 1 || touched[0] != "edge-a" {
+		t.Fatalf("touched gateways = %v", touched)
+	}
+}
+
+func TestRemoveResourcesRequiresCascadeForGateway(t *testing.T) {
+	current := &Manifest{
+		Version:  1,
+		Gateways: map[string]Gateway{"edge-a": validGateway()},
+		Routes:   map[string]Route{"web": validRoute("edge-a", "monshunter.xyz")},
+	}
+	_, _, err := RemoveResources(current, []ResourceRef{{Kind: "Gateway", Name: "edge-a"}}, false)
+	if err == nil || !strings.Contains(err.Error(), "--cascade") {
+		t.Fatalf("RemoveResources() error = %v", err)
+	}
+
+	remaining, touched, err := RemoveResources(current, []ResourceRef{{Kind: "Gateway", Name: "edge-a"}}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(remaining.Gateways) != 0 || len(remaining.Routes) != 0 || len(touched) != 1 || touched[0] != "edge-a" {
+		t.Fatalf("unexpected cascade result: %#v, %v", remaining, touched)
+	}
+}
+
+func TestManifestAllowsGatewayWithoutRoutes(t *testing.T) {
+	manifest := &Manifest{Version: 1, Gateways: map[string]Gateway{"edge-a": validGateway()}, Routes: map[string]Route{}}
+	if err := manifest.Validate(); err != nil {
+		t.Fatalf("Validate() error = %v", err)
+	}
+}
+
 func loadTestManifest(t *testing.T, content string) (*Manifest, error) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "onecat.yaml")

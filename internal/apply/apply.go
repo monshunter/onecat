@@ -74,6 +74,23 @@ type fileBackup struct {
 	exists bool
 }
 
+type remoteChangePlan struct {
+	Gateway bool
+	Routes  bool
+}
+
+var gatewayRemoteFileNames = []string{
+	"caddy_binary",
+	"frps_binary",
+	"frps_config",
+	"caddy_unit",
+	"frps_unit",
+	"frp_token",
+	"ca_certificate",
+	"frps_certificate",
+	"frps_key",
+}
+
 func New(output io.Writer) *Runner {
 	return &Runner{Output: output, Now: time.Now}
 }
@@ -147,7 +164,8 @@ func (r *Runner) applyGateway(ctx context.Context, manifest *config.Manifest, ma
 	}
 	manifestHash := hashBytes(manifestBytes)
 
-	remoteChanged := !remoteMatches(initial.Snapshot, bundle.RemoteFiles) || material.Rotated || !initial.Snapshot.FRPSActive || !initial.Snapshot.CaddyActive
+	remoteChanges := planRemoteChanges(initial.Snapshot, bundle.RemoteFiles, material.Rotated)
+	remoteChanged := remoteChanges.Gateway || remoteChanges.Routes
 	clientFiles := map[string]string{
 		paths.FRPCBinary:    bundle.LocalFiles[paths.FRPCBinary],
 		paths.FRPCConfig:    bundle.LocalFiles[paths.FRPCConfig],
@@ -204,24 +222,30 @@ func (r *Runner) applyGateway(ctx context.Context, manifest *config.Manifest, ma
 		}
 		files := []remote.UploadFile{
 			{Name: "caddy", Mode: 0o755, Data: bundle.CaddyBinary},
-			{Name: "frps", Mode: 0o755, Data: bundle.FRPSBinary},
 			{Name: "Caddyfile", Mode: 0o640, Data: bundle.Caddyfile},
-			{Name: "frps.toml", Mode: 0o640, Data: bundle.FRPSConfig},
-			{Name: "frps.verify.toml", Mode: 0o600, Data: render.FRPS(gateway, verifyPaths)},
-			{Name: "frp.token", Mode: 0o600, Data: token},
-			{Name: "ca.crt", Mode: 0o644, Data: material.CACertificate},
-			{Name: "frps.crt", Mode: 0o644, Data: material.ServerCertificate},
-			{Name: "frps.key", Mode: 0o600, Data: material.ServerKey},
-			{Name: "onecat-frps.service", Mode: 0o644, Data: bundle.FRPSUnit},
-			{Name: "onecat-caddy.service", Mode: 0o644, Data: bundle.CaddyUnit},
 			{Name: "provenance.json", Mode: 0o640, Data: provenanceBytes},
+		}
+		if remoteChanges.Gateway {
+			files = append(files,
+				remote.UploadFile{Name: "frps", Mode: 0o755, Data: bundle.FRPSBinary},
+				remote.UploadFile{Name: "frps.toml", Mode: 0o640, Data: bundle.FRPSConfig},
+				remote.UploadFile{Name: "frps.verify.toml", Mode: 0o600, Data: render.FRPS(gateway, verifyPaths)},
+				remote.UploadFile{Name: "frp.token", Mode: 0o600, Data: token},
+				remote.UploadFile{Name: "ca.crt", Mode: 0o644, Data: material.CACertificate},
+				remote.UploadFile{Name: "frps.crt", Mode: 0o644, Data: material.ServerCertificate},
+				remote.UploadFile{Name: "frps.key", Mode: 0o600, Data: material.ServerKey},
+				remote.UploadFile{Name: "onecat-frps.service", Mode: 0o644, Data: bundle.FRPSUnit},
+				remote.UploadFile{Name: "onecat-caddy.service", Mode: 0o644, Data: bundle.CaddyUnit},
+			)
 		}
 		files = append(files, remote.UploadFile{Name: "checksums.sha256", Mode: 0o600, Data: checksumFile(files)})
 		if err := r.SSH.Upload(ctx, gateway, stage, files); err != nil {
 			return err
 		}
-		if _, err := r.SSH.RunScript(ctx, gateway, true, installGatewayScript, stage, gatewayID, ownerToken, strconv.Itoa(gateway.Control.Port)); err != nil {
-			return err
+		if remoteChanges.Gateway {
+			if _, err := r.SSH.RunScript(ctx, gateway, true, installGatewayScript, stage, gatewayID, ownerToken, strconv.Itoa(gateway.Control.Port)); err != nil {
+				return err
+			}
 		}
 	}
 	if err := probeControlTLS(ctx, gateway, material.CACertificate, render.ServerName(gatewayID)); err != nil {
@@ -245,12 +269,24 @@ func (r *Runner) applyGateway(ctx context.Context, manifest *config.Manifest, ma
 	if err := waitForTunnel(ctx, r.SSH, manifest, gatewayID); err != nil {
 		return err
 	}
-	rollbackNeeded = false
 
-	if remoteChanged {
-		if _, err := r.SSH.RunScript(ctx, gateway, true, publishCaddyScript, stage, gatewayID, ownerToken); err != nil {
+	remoteRouteRollbackNeeded := false
+	defer func() {
+		if remoteRouteRollbackNeeded {
+			rollbackContext, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			_, _ = r.SSH.RunScript(rollbackContext, gateway, true, rollbackCaddyScript, stage, gatewayID, ownerToken)
+		}
+	}()
+	if remoteChanges.Routes {
+		expectPublic := "0"
+		if hasRoutesForGateway(manifest, gatewayID) {
+			expectPublic = "1"
+		}
+		if _, err := r.SSH.RunScript(ctx, gateway, true, publishCaddyScript, stage, gatewayID, ownerToken, expectPublic); err != nil {
 			return err
 		}
+		remoteRouteRollbackNeeded = true
 	}
 	if err := waitForPublicHTTPS(ctx, manifest, gatewayID); err != nil {
 		return err
@@ -265,9 +301,11 @@ func (r *Runner) applyGateway(ctx context.Context, manifest *config.Manifest, ma
 	if err := localstate.AtomicWrite(paths.Provenance, append(localProvenance, '\n'), 0o600); err != nil {
 		return err
 	}
+	rollbackNeeded = false
+	remoteRouteRollbackNeeded = false
 
 	changed := 0
-	if remoteChanged {
+	if remoteChanges.Gateway {
 		changed++
 		fmt.Fprintf(r.Output, "gateway/%s              configured\n", gatewayID)
 	} else {
@@ -769,16 +807,29 @@ func hashFile(path string) (string, error) {
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
-func remoteMatches(snapshot remote.Snapshot, expected map[string]string) bool {
+func planRemoteChanges(snapshot remote.Snapshot, expected map[string]string, materialRotated bool) remoteChangePlan {
 	if !snapshot.OneCatOwned || snapshot.GatewayID == "" {
-		return false
+		return remoteChangePlan{Gateway: true, Routes: true}
 	}
-	for name, hash := range expected {
-		if snapshot.Hashes[name] != hash {
-			return false
+	plan := remoteChangePlan{
+		Gateway: materialRotated || !snapshot.FRPSActive,
+		Routes:  !snapshot.CaddyActive || snapshot.Hashes["caddy_config"] != expected["caddy_config"],
+	}
+	for _, name := range gatewayRemoteFileNames {
+		if snapshot.Hashes[name] != expected[name] {
+			plan.Gateway = true
 		}
 	}
-	return true
+	return plan
+}
+
+func hasRoutesForGateway(manifest *config.Manifest, gatewayID string) bool {
+	for _, route := range manifest.Routes {
+		if route.Gateway == gatewayID {
+			return true
+		}
+	}
+	return false
 }
 
 func localMatches(expected map[string]string) bool {

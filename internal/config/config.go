@@ -135,10 +135,6 @@ func (m *Manifest) Validate() error {
 	if len(m.Gateways) == 0 {
 		problems = append(problems, "gateways must contain at least one gateway")
 	}
-	if len(m.Routes) == 0 {
-		problems = append(problems, "routes must contain at least one route")
-	}
-
 	gatewayIDs := sortedKeys(m.Gateways)
 	for _, id := range gatewayIDs {
 		gateway := m.Gateways[id]

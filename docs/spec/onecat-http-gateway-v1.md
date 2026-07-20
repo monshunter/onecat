@@ -3,18 +3,19 @@
 ## 1. 文档状态
 
 - 状态：已确认
-- 实施状态：`v0.1.0` 已实现并通过当前目标环境验收
-- 适用版本：OneCat V1.0
+- 实施状态：`v0.2.0` resource lifecycle 已实现并通过当前目标环境验收
+- 适用版本：OneCat V1.1
 - 最后确认日期：2026-07-20
 
-本 Spec 定义 OneCat V1.0 的当前行为和验收边界。实现证据见 `docs/evidence/onecat-v0.1.0-e2e-2026-07-20.md`；超出本节支持矩阵的能力不因代码结构可扩展而视为已交付。
+本 Spec 定义 OneCat V1.1 的当前行为和验收边界。基础链路证据见 `docs/evidence/onecat-v0.1.0-e2e-2026-07-20.md`，resource lifecycle 证据见 `docs/evidence/onecat-v0.2.0-resource-lifecycle-e2e-2026-07-20.md`；超出本节支持矩阵的能力不因代码结构可扩展而视为已交付。
 
 ## 2. 目标
 
-OneCat V1 将 macOS 上的本地 HTTP 服务通过短期云服务器发布为公网 HTTPS 服务，并提供类似 `kubectl apply` 的声明式操作体验：
+OneCat V1 将 macOS 上的本地 HTTP 服务通过短期云服务器发布为公网 HTTPS 服务，并提供类似 `kubectl apply/delete` 的声明式资源操作体验：
 
 ```bash
 onecat apply -f onecat.yaml
+onecat delete -f route.yaml
 ```
 
 用户在云厂商控制台手工配置 DNS `A`/`AAAA` 记录后，OneCat 负责：
@@ -39,7 +40,8 @@ onecat apply -f onecat.yaml
 - 远程管理：OpenSSH，使用 SSH key；远程用户为 `root` 或具备免交互 sudo 权限的用户。
 - 公网服务协议：HTTP、WebSocket、SSE，经 Caddy 强制提供 HTTPS。
 - 域名：显式列出的普通域名；一条 route 可拥有多个域名。
-- 网关：支持多逻辑 gateway；一条 route 只归属一个 gateway。
+- 网关：支持多逻辑 gateway；一个 gateway 可独立安装并承载多条 route，一条 route 只归属一个 gateway。
+- 资源操作：Gateway/Route 可独立 upsert；输入缺项保留既有资源，删除必须使用显式 `delete`。
 - DNS：用户在云厂商自行配置，OneCat 只生成期望值并验证。
 - 进程管理：云端 systemd，本地 macOS launchd。
 
@@ -64,7 +66,7 @@ onecat apply -f onecat.yaml
 
 ### 4.1 唯一声明 owner
 
-`onecat.yaml` 是 gateway 和 route 期望状态的唯一人工维护 owner。Caddyfile、frp 配置、LaunchAgent 和 systemd unit 都是其确定性投影，不允许再作为人工配置入口。
+Gateway/Route resource 文件是期望状态的人工维护 owner。OneCat 在每个 gateway 的 managed manifest 中保存成功 apply 后的完整资源集合，用于组合后续的局部 apply 和无人值守 reconcile；该文件是可重建的运行状态，不是第二个人工编辑入口。Caddyfile、frp 配置、LaunchAgent 和 systemd unit 都是完整资源集合的确定性投影，不允许再作为人工配置入口。
 
 ### 4.2 物理服务器不是业务身份
 
@@ -146,6 +148,43 @@ transport.tls.serverName = "edge-a.gateway.onecat.internal"
 
 ### 6.1 示例
 
+推荐使用可独立 apply/delete 的 resource document；同一文件可以包含多个 YAML document：
+
+```yaml
+apiVersion: onecat.dev/v1alpha1
+kind: Gateway
+metadata:
+  name: edge-a
+spec:
+  ssh:
+    host: 203.0.113.10
+    port: 22
+    user: root
+  control:
+    port: 7000
+  public:
+    ipv4: 203.0.113.10
+  platform: debian-systemd
+---
+apiVersion: onecat.dev/v1alpha1
+kind: Route
+metadata:
+  name: web
+spec:
+  gateway: edge-a
+  domains:
+    - app.example.com
+  origin:
+    host: 127.0.0.1
+    port: 8080
+  health:
+    path: /
+    success_statuses:
+      - 200
+```
+
+原有聚合 manifest 继续兼容：
+
 ```yaml
 version: 1
 
@@ -188,8 +227,10 @@ routes:
 
 ### 6.2 顶层约束
 
-- `version` 必填，V1 只接受整数 `1`。
-- `gateways` 和 `routes` 必须是以稳定资源 ID 为 key 的对象。
+- resource document 的 `apiVersion` 固定为 `onecat.dev/v1alpha1`，`kind` 为 `Gateway` 或 `Route`，`metadata.name` 是稳定资源 ID。
+- 聚合 manifest 的 `version` 必填，V1 只接受整数 `1`；`gateways` 和 `routes` 必须是以稳定资源 ID 为 key 的对象。
+- `apply -f` 对文件中声明的资源执行 upsert，并与已成功托管的其他资源组合；输入缺项不得解释为删除。
+- 一个 gateway 可以在没有 route 时独立安装和维护。
 - 未识别字段必须报错，不得静默忽略拼写错误。
 - 资源 ID 只允许小写字母、数字和 `-`，且必须以字母或数字开头和结尾。
 - manifest 不得包含 token、私钥或 DNS API credential。
@@ -286,6 +327,9 @@ routes:
 ```bash
 onecat diff -f onecat.yaml
 onecat apply -f onecat.yaml
+onecat delete -f route.yaml
+onecat delete route/monshunter-web
+onecat delete gateway/edge-a
 onecat status -f onecat.yaml
 onecat status -f onecat.yaml route/monshunter-web --watch
 onecat logs -f onecat.yaml gateway/edge-a
@@ -306,20 +350,28 @@ onecat logs -f onecat.yaml route/monshunter-web
 - 可通过 `--timeout <duration>` 调整等待时间。
 - 对每个 gateway 获取本地锁和远程锁；已存在活跃 apply 时拒绝并报告 owner。
 - 相同 manifest、相同有效运行状态下重复执行必须报告零变更。
-- 不因资源从 manifest 消失而自动删除。
+- 文件中未声明的既有资源必须保留；只有显式 `delete` 才能删除。
 - 不自动 merge 或覆盖来源不明的已有 Caddy/frp 部署。
 
-### 8.4 `status`
+### 8.4 `delete`
+
+- `delete -f <file>` 删除文件中明确列出的资源；也支持 `delete route/<id>` 和 `delete gateway/<id>`。
+- route 删除在所属 gateway 锁内聚合剩余 route，先验证候选配置，再更新 frpc/Caddy，并证明其他 route 仍为 Ready。
+- gateway 存在 route 时默认拒绝删除；只有显式 `--cascade` 才允许级联删除。
+- gateway 删除只操作 gateway ID 完全匹配的 OneCat-owned 路径和服务；来源不明或 owner 不匹配时失败关闭。
+- `--purge` 才删除本地 gateway identity 和远端 Caddy 数据；普通 gateway delete 保留这些可恢复状态并明确报告路径。
+
+### 8.5 `status`
 
 - 只读检查当前状态。
 - `--watch` 持续重读 live state，直到 Ready、超时或用户中断；当前为 False 的 condition 可以在等待期间恢复。
 - 不使用历史 apply 成功作为当前 Ready 证据。
 
-### 8.5 清理边界
+### 8.6 清理边界
 
-- V1.0 不提供 `delete` 或 `--prune`，普通 `apply` 也不执行隐式删除。
-- manifest 中消失的已托管资源由 `diff` 报告为 `ORPHANED`。
-- 自动删除需要单独定义确认、回滚、证书存储和 gateway 级联语义，不能由本版本猜测用户意图。
+- 普通 `apply` 不执行隐式删除，也不提供把缺项解释为删除的 `--prune`。
+- route 删除、gateway 删除和 gateway `--purge` 是不同风险等级；不得相互隐式级联。
+- 删除失败必须恢复本次变更前的同 owner 有效配置；不得删除来源不明的数据。
 
 ## 9. `apply` 执行协议
 
@@ -538,16 +590,20 @@ Result: READY
 5. Caddy 加载域名并自动申请证书。
 6. 真实公网 HTTPS 验收。
 
-### 12.4 manifest 中消失的资源
+### 12.4 删除 route
 
-普通 apply 只报告：
+1. 从 managed resource set 中解析 route owner，并获取所属 gateway 本地锁和远程锁。
+2. 使用剩余 route 生成完整 frpc/Caddy 候选并完成真实语法验证。
+3. 原子更新 frpc，再验证所有保留 route 的回环隧道。
+4. reload Caddy，验证所有保留 route 的公网 HTTPS；失败时恢复旧 frpc/Caddy。
+5. 成功后提交 managed manifest 和 provenance。Caddy 证书数据不得因 route 删除而清理。
 
-```text
-route/old-service is managed by OneCat but absent from desired state
-Automated deletion is not supported in V1.0; clean up only after an explicit ownership audit.
-```
+### 12.5 删除 gateway
 
-V1.0 不保留无实际行为的 `--prune` 占位参数。
+- 存在 route 时默认拒绝；`--cascade` 按 route 后 gateway 的顺序执行。
+- 远端只清理 owner ID 匹配的 OneCat systemd unit、配置和 binary。
+- 普通删除保留 gateway identity 和 Caddy 数据，以支持误操作恢复；`--purge` 才清理这些不可重建或重建代价较高的状态。
+- 物理服务器或 SSH 不可达时不得谎报删除成功；本地状态保持可重试。
 
 ## 13. 所有权和漂移
 
@@ -704,16 +760,16 @@ https://monshunter.xyz
 1. OneCat CLI 使用 Go 实现并交付为 macOS 单二进制。
 2. OneCat 调用系统 OpenSSH，继承用户当前 SSH key、agent、`known_hosts` 和连接安全语义，不在 V1 自行实现 SSH 协议栈。
 3. Go module path 为 `github.com/monshunter/onecat`。
-4. manifest 使用 Go typed struct 和 strict known-fields 解码；V1 不引入第二套配置 merge owner。
+4. 聚合 manifest 和 Gateway/Route resource document 使用 Go typed struct 和 strict known-fields 解码；managed manifest 是成功组合状态，不是第二个人工编辑 owner。
 
-V1.0 已交付远程幂等写入、provenance、同 owner 回滚、macOS LaunchAgent、云端 systemd、内部 PKI 自动轮换、WebSocket/SSE 真实链路验证和每日无人值守 reconcile。
+V1.1 已交付远程幂等写入、provenance、同 owner 回滚、macOS LaunchAgent、云端 systemd、内部 PKI 自动轮换、WebSocket/SSE 真实链路验证、每日无人值守 reconcile、独立 Gateway/Route、局部 upsert、显式 route delete 和 gateway delete contract。
 
 以下能力仍在当前版本边界之外：
 
-1. `delete`、`--prune` 和 gateway 级联清理。
+1. 把 manifest 缺项解释为删除的 `--prune`。
 2. Debian、Linux 本地客户端、Intel Mac 和 ARM 云服务器。
 3. 自动修改 DNS、安全组、SSH host key 或云服务器生命周期。
 4. 多 gateway HA、跨服务器公网证书存储和异常丢失后的自动凭证轮换。
-5. 使用独立测试域名完成 ACME 故障注入、短周期续期和全新服务器重建演练。
+5. 使用独立测试服务器完成真实 gateway delete/purge、ACME 故障注入、短周期续期和全新服务器重建演练。
 
 新增能力必须先更新 Spec，不得由实现静默扩大授权范围。

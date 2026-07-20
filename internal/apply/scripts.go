@@ -176,6 +176,7 @@ fi
 systemctl is-active --quiet onecat-frps.service
 for attempt in 1 2 3 4 5; do
   if ss -H -ltn "sport = :$control_port" | grep -q . && ss -H -ltn "sport = :8080" | grep -q '127.0.0.1:8080'; then
+    [ -z "$backup" ] || rm -rf "$backup"
     trap - EXIT
     exit 0
   fi
@@ -190,14 +191,17 @@ decode() { printf '%s' "$1" | base64 -d; }
 stage=$(decode "$1")
 gateway_id=$(decode "$2")
 owner_token=$(decode "$3")
+expect_public=$(decode "$4")
 case "$stage" in /var/tmp/onecat-stage.*) ;;
   *) echo "invalid stage path" >&2; exit 2;;
 esac
 lock="/var/lock/onecat-$gateway_id"
 [ -r "$lock/owner" ] && [ "$(cat "$lock/owner")" = "$owner_token" ] || { echo "remote apply lock ownership lost" >&2; exit 3; }
 [ "$(tr -d '\r\n' < /etc/onecat/gateway-id)" = "$gateway_id" ] || { echo "gateway ownership lost" >&2; exit 4; }
+case "$expect_public" in 0|1) ;; *) echo "invalid public listener expectation" >&2; exit 2;; esac
 touch "$lock"
 
+(cd "$stage" && sha256sum -c checksums.sha256)
 "$stage/caddy" validate --config "$stage/Caddyfile" --adapter caddyfile >/dev/null
 
 old_config=
@@ -205,6 +209,13 @@ was_active=0
 if [ -f /etc/onecat/Caddyfile ]; then
   old_config="$stage/Caddyfile.previous"
   cp -a /etc/onecat/Caddyfile "$old_config"
+else
+  : > "$stage/Caddyfile.absent"
+fi
+if [ -f /etc/onecat/provenance.json ]; then
+  cp -a /etc/onecat/provenance.json "$stage/provenance.json.previous"
+else
+  : > "$stage/provenance.json.absent"
 fi
 if systemctl is-active --quiet onecat-caddy.service; then
   was_active=1
@@ -244,15 +255,56 @@ if ! systemctl is-active --quiet onecat-caddy.service; then
   echo "Caddy did not remain active; previous config restored" >&2
   exit 6
 fi
-for attempt in 1 2 3 4 5; do
-  if ss -H -ltn "sport = :80" | grep -q . && ss -H -ltn "sport = :443" | grep -q .; then
-    exit 0
+if [ "$expect_public" -eq 1 ]; then
+  listeners_ready=0
+  for attempt in 1 2 3 4 5; do
+    if ss -H -ltn "sport = :80" | grep -q . && ss -H -ltn "sport = :443" | grep -q .; then
+      listeners_ready=1
+      break
+    fi
+    sleep 1
+  done
+  if [ "$listeners_ready" -ne 1 ]; then
+    restore_caddy
+    echo "Caddy listeners did not become ready" >&2
+    exit 6
   fi
-  sleep 1
-done
-restore_caddy
-echo "Caddy listeners did not become ready" >&2
-exit 6
+fi
+if ! install -o root -g onecat -m 0640 "$stage/provenance.json" /etc/onecat/provenance.json.onecat-new; then
+  restore_caddy
+  exit 6
+fi
+mv -f /etc/onecat/provenance.json.onecat-new /etc/onecat/provenance.json
+exit 0
+`
+
+const rollbackCaddyScript = `set -eu
+decode() { printf '%s' "$1" | base64 -d; }
+stage=$(decode "$1")
+gateway_id=$(decode "$2")
+owner_token=$(decode "$3")
+case "$stage" in /var/tmp/onecat-stage.*) ;;
+  *) echo "invalid stage path" >&2; exit 2;;
+esac
+lock="/var/lock/onecat-$gateway_id"
+[ -r "$lock/owner" ] && [ "$(cat "$lock/owner")" = "$owner_token" ] || { echo "remote apply lock ownership lost" >&2; exit 3; }
+[ "$(tr -d '\r\n' < /etc/onecat/gateway-id)" = "$gateway_id" ] || { echo "gateway ownership lost" >&2; exit 4; }
+
+if [ -f "$stage/Caddyfile.previous" ]; then
+  install -o onecat -g onecat -m 0640 "$stage/Caddyfile.previous" /etc/onecat/Caddyfile.onecat-rollback
+  mv -f /etc/onecat/Caddyfile.onecat-rollback /etc/onecat/Caddyfile
+  systemctl reload onecat-caddy.service || systemctl restart onecat-caddy.service
+elif [ -f "$stage/Caddyfile.absent" ]; then
+  rm -f /etc/onecat/Caddyfile
+  systemctl stop onecat-caddy.service || true
+fi
+if [ -f "$stage/provenance.json.previous" ]; then
+  install -o root -g onecat -m 0640 "$stage/provenance.json.previous" /etc/onecat/provenance.json.onecat-rollback
+  mv -f /etc/onecat/provenance.json.onecat-rollback /etc/onecat/provenance.json
+elif [ -f "$stage/provenance.json.absent" ]; then
+  rm -f /etc/onecat/provenance.json
+fi
+echo "previous OneCat-owned route state restored" >&2
 `
 
 const tunnelProbeScript = `set -eu
@@ -282,6 +334,39 @@ if [ -r "$lock/owner" ] && [ "$(cat "$lock/owner")" = "$owner_token" ]; then
 fi
 if [ -d "$stage" ] && [ ! -L "$stage" ]; then
   rm -rf "$stage"
+fi
+`
+
+const deleteGatewayScript = `set -eu
+decode() { printf '%s' "$1" | base64 -d; }
+gateway_id=$(decode "$1")
+owner_token=$(decode "$2")
+purge=$(decode "$3")
+case "$gateway_id" in ''|*[!a-z0-9-]*) echo "invalid gateway ID" >&2; exit 2;; esac
+case "$purge" in 0|1) ;; *) echo "invalid purge mode" >&2; exit 2;; esac
+lock="/var/lock/onecat-$gateway_id"
+[ -r "$lock/owner" ] && [ "$(cat "$lock/owner")" = "$owner_token" ] || { echo "remote delete lock ownership lost" >&2; exit 3; }
+[ -r /etc/onecat/gateway-id ] || { echo "OWNERSHIP_CONFLICT: gateway owner marker is absent" >&2; exit 4; }
+[ "$(tr -d '\r\n' < /etc/onecat/gateway-id)" = "$gateway_id" ] || { echo "OWNERSHIP_CONFLICT: gateway ID differs" >&2; exit 4; }
+
+systemctl disable --now onecat-caddy.service onecat-frps.service >/dev/null 2>&1 || true
+rm -f /etc/systemd/system/onecat-caddy.service /etc/systemd/system/onecat-frps.service
+systemctl daemon-reload
+rm -rf /usr/local/lib/onecat
+if [ "$purge" -eq 1 ]; then
+  rm -rf /etc/onecat /var/lib/onecat
+  if id onecat >/dev/null 2>&1; then
+    userdel onecat
+  fi
+else
+  rm -f /etc/onecat/Caddyfile /etc/onecat/frps.toml /etc/onecat/provenance.json
+fi
+[ ! -e /etc/systemd/system/onecat-caddy.service ]
+[ ! -e /etc/systemd/system/onecat-frps.service ]
+[ ! -e /usr/local/lib/onecat ]
+if systemctl is-active --quiet onecat-caddy.service || systemctl is-active --quiet onecat-frps.service; then
+  echo "OneCat service remained active after delete" >&2
+  exit 8
 fi
 `
 

@@ -94,11 +94,6 @@ func ManagedDiff(manifest *config.Manifest, report discovery.Report) ([]DiffEntr
 			}
 		}
 	}
-	orphans, err := orphanGateways(home, manifest)
-	if err != nil {
-		return nil, err
-	}
-	entries = append(entries, orphans...)
 	return entries, nil
 }
 
@@ -154,33 +149,6 @@ func routeReason(action string) string {
 	default:
 		return "gateway reconciliation is required"
 	}
-}
-
-func orphanGateways(home string, manifest *config.Manifest) ([]DiffEntry, error) {
-	stateDirectory := filepath.Join(home, "Library", "Application Support", "OneCat", "state", "gateways")
-	directoryEntries, err := os.ReadDir(stateDirectory)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	var entries []DiffEntry
-	for _, entry := range directoryEntries {
-		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
-			continue
-		}
-		gatewayID := strings.TrimSuffix(entry.Name(), ".json")
-		if _, desired := manifest.Gateways[gatewayID]; desired {
-			continue
-		}
-		entries = append(entries, DiffEntry{
-			Resource: "gateway/" + gatewayID,
-			Action:   "ORPHANED",
-			Reason:   "managed gateway is absent from desired state; explicit delete required",
-		})
-	}
-	return entries, nil
 }
 
 func probePublicTLS(ctx context.Context, publicIP, domain string) (*x509.Certificate, error) {

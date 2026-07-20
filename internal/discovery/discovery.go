@@ -91,7 +91,7 @@ func (i *Inspector) Inspect(ctx context.Context, manifest *config.Manifest) Repo
 		snapshot, err := i.Remote.Discover(remoteContext, gateway, domains)
 		cancel()
 
-		gatewayReady := gatewayCondition(gateway, snapshot, err, now)
+		gatewayReady := gatewayCondition(gateway, snapshot, err, len(domains) > 0, now)
 		controlReady := i.controlCondition(ctx, gateway, snapshot, err, now)
 		report.Gateways[gatewayID] = GatewayResult{
 			Snapshot:  snapshot,
@@ -149,7 +149,7 @@ func (i *Inspector) originCondition(route config.Route, now time.Time) Condition
 	return condition("OriginReady", StatusTrue, "ProbeSucceeded", fmt.Sprintf("HTTP %d from %s", response.StatusCode, requestURL.String()), now)
 }
 
-func gatewayCondition(gateway config.Gateway, snapshot remote.Snapshot, err error, now time.Time) Condition {
+func gatewayCondition(gateway config.Gateway, snapshot remote.Snapshot, err error, expectPublicListeners bool, now time.Time) Condition {
 	if err != nil {
 		return condition("GatewayReady", StatusUnknown, "SSHDiscoveryFailed", err.Error(), now)
 	}
@@ -165,7 +165,10 @@ func gatewayCondition(gateway config.Gateway, snapshot remote.Snapshot, err erro
 	if !snapshot.CaddyInstalled || !snapshot.FRPSInstalled {
 		return condition("GatewayReady", StatusFalse, "ComponentsAbsent", fmt.Sprintf("%s %s; Caddy/frps and listeners are not fully ready", snapshot.OSID, snapshot.OSVersion), now)
 	}
-	if !snapshot.CaddyActive || !snapshot.FRPSActive || !snapshot.Listeners[80] || !snapshot.Listeners[443] || !snapshot.Listeners[gateway.Control.Port] || !snapshot.Listeners[8080] {
+	if !snapshot.CaddyActive || !snapshot.FRPSActive || !snapshot.Listeners[gateway.Control.Port] || !snapshot.Listeners[8080] {
+		return condition("GatewayReady", StatusFalse, "ComponentsNotReady", "managed services or listeners are not fully ready", now)
+	}
+	if expectPublicListeners && (!snapshot.Listeners[80] || !snapshot.Listeners[443]) {
 		return condition("GatewayReady", StatusFalse, "ComponentsNotReady", "managed services or listeners are not fully ready", now)
 	}
 	return condition("GatewayReady", StatusTrue, "ComponentsReady", fmt.Sprintf("%s %s (%s) components are active", snapshot.OSID, snapshot.OSVersion, snapshot.Arch), now)

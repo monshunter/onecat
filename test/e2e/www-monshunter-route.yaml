@@ -1,0 +1,15 @@
+apiVersion: onecat.dev/v1alpha1
+kind: Route
+metadata:
+  name: www-monshunter-web
+spec:
+  gateway: monshunter-edge
+  domains:
+    - www.monshunter.xyz
+  origin:
+    host: 127.0.0.1
+    port: 8083
+  health:
+    path: /
+    success_statuses:
+      - 200

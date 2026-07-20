@@ -29,10 +29,11 @@ func TestRemoteScriptsContainUpdateRollback(t *testing.T) {
 		"previous OneCat-owned gateway state restored",
 		"restore_caddy",
 		"previous config restored",
+		"previous OneCat-owned route state restored",
 		"control_port=$(decode \"$4\")",
 		"sport = :$control_port",
 	} {
-		if !strings.Contains(installGatewayScript+publishCaddyScript, required) {
+		if !strings.Contains(installGatewayScript+publishCaddyScript+rollbackCaddyScript, required) {
 			t.Fatalf("remote scripts are missing %q", required)
 		}
 	}
@@ -43,7 +44,9 @@ func TestRemoteScriptsPassShellSyntax(t *testing.T) {
 		"acquire-lock": acquireRemoteLockScript,
 		"install":      installGatewayScript,
 		"publish":      publishCaddyScript,
+		"rollback":     rollbackCaddyScript,
 		"cleanup":      cleanupRemoteScript,
+		"delete":       deleteGatewayScript,
 		"logs":         logsScript,
 	} {
 		command := exec.Command("/bin/sh", "-n")

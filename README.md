@@ -2,10 +2,12 @@
 
 OneCat 是一个面向短期云服务器的声明式 HTTP 网关 CLI。它把 macOS 回环地址上的 HTTP 服务通过 frp 映射到 Ubuntu 云服务器，并由 Caddy 自动申请、保存和续期公开可信 TLS 证书。
 
-用户只维护一份 `onecat.yaml`，创建和更新使用同一个命令：
+Gateway 和 Route 是可独立维护的 resource。创建和更新使用同一个命令，删除必须显式执行：
 
 ```bash
-onecat apply -f onecat.yaml
+onecat apply -f gateway.yaml
+onecat apply -f route-web.yaml
+onecat delete -f route-web.yaml
 ```
 
 ## 当前支持范围
@@ -16,9 +18,11 @@ onecat apply -f onecat.yaml
 - 控制链路：frpc 直接连接声明的公网 IP，可选本机 `/etc/hosts` 别名；不使用 route domain 或应用层代理。
 - DNS：用户自行维护 A/AAAA；OneCat 从云服务器网络验证权威记录，不使用 macOS 代理 fake-IP 结果。
 - TLS：Caddy 管理公网证书；OneCat 管理 frps 内部 CA、服务证书和自动轮换。
+- 资源：一台 gateway 可以独立安装并承载多条 route；局部 apply 不会删除输入文件中未声明的既有资源。
+- 删除：支持显式删除 route；gateway 有 route 时默认拒绝删除，必须显式 `--cascade`。
 
 V1 不支持公开的非 HTTP TCP/UDP 服务，也不会修改 DNS、`/etc/hosts`、SSH key、`known_hosts` 或云安全组。
-V1 也不自动删除线上 route。manifest 中消失的资源只由 `diff` 报告为 `ORPHANED`，避免误删短期服务器上的服务。
+普通 `apply` 和文件缺项都不会触发隐式删除，也不提供 `--prune`。
 
 ## 构建
 
@@ -38,35 +42,39 @@ go run ./cmd/onecat validate -f onecat.yaml
 ## 配置
 
 ```yaml
-version: 1
-
-gateways:
-  edge-a:
-    ssh:
-      host: 203.0.113.10
-      port: 22
-      user: root
-    control:
-      port: 7000
-    public:
-      ipv4: 203.0.113.10
-    platform: debian-systemd
-
-routes:
-  web:
-    gateway: edge-a
-    domains:
-      - app.example.com
-    origin:
-      host: 127.0.0.1
-      port: 8080
-    health:
-      path: /
-      success_statuses:
-        - 200
+apiVersion: onecat.dev/v1alpha1
+kind: Gateway
+metadata:
+  name: edge-a
+spec:
+  ssh:
+    host: 203.0.113.10
+    port: 22
+    user: root
+  control:
+    port: 7000
+  public:
+    ipv4: 203.0.113.10
+  platform: debian-systemd
+---
+apiVersion: onecat.dev/v1alpha1
+kind: Route
+metadata:
+  name: web
+spec:
+  gateway: edge-a
+  domains:
+    - app.example.com
+  origin:
+    host: 127.0.0.1
+    port: 8080
+  health:
+    path: /
+    success_statuses:
+      - 200
 ```
 
-示例中的 `203.0.113.10` 是文档保留地址，不能用于真实 apply。请将实际 SSH 地址、公网 IP 和域名写入本地 `onecat.yaml`；该文件默认不进入 Git。完整 contract 见 [V1 Spec](docs/spec/onecat-http-gateway-v1.md)。
+同一文件可包含多个 resource document，也可将 Gateway 和每条 Route 拆成独立文件。原有 `version: 1` 聚合 manifest 继续兼容，但现在同样采用 upsert 语义。示例中的 `203.0.113.10` 是文档保留地址，不能用于真实 apply。完整 contract 见 [V1 Spec](docs/spec/onecat-http-gateway-v1.md)。
 
 ## 使用
 
@@ -79,6 +87,13 @@ onecat diff -f onecat.yaml
 
 # 创建或更新，并等待真实公网 HTTPS Ready
 onecat apply -f onecat.yaml --timeout 5m
+
+# 独立增加一条 route，不影响同 gateway 的其他 route
+onecat apply -f route-web.yaml --timeout 5m
+
+# 显式删除 route；gateway 删除存在 route 时默认失败
+onecat delete -f route-web.yaml --timeout 5m
+onecat delete gateway/edge-a --cascade
 
 # 重新读取所有实时 condition
 onecat status -f onecat.yaml
@@ -108,6 +123,8 @@ frpc candidate -> launchd -> tunnel loopback probe
                   v
 Caddy candidate -> automatic HTTPS -> direct public E2E
 ```
+
+route-only 变更只更新完整的 frpc route 集合并 reload Caddy，不重新安装或重启共享 frps。删除 route 使用同一候选验证和回滚协议，Caddy 证书数据不会随 route 删除而清理。
 
 任何 DNS、origin、控制别名或 owner 前置条件失败都会发生在服务修改之前。生成配置先通过真实 `frps verify`、`frpc verify`、`caddy validate` 和 systemd/LaunchAgent 语法检查。
 
@@ -144,6 +161,8 @@ token、CA 私钥和 frps 私钥不会进入 manifest、Git、生成配置、命
 
 OneCat 为每个 gateway 安装每日 reconcile LaunchAgent。内部 frps 证书有效期为 90 天，进入 30 天续期窗口后自动轮换；稳定 gateway CA 和 token 在普通 apply 中复用。
 
+每个 gateway 的 managed manifest 保存最近一次成功 apply 后的完整资源集合。后续只 apply 单条 Route 时，OneCat 会与该集合组合后生成完整 frpc/Caddy 配置；managed manifest 是可重建的运行状态，不应人工编辑。
+
 更换短期云服务器时，先在 manifest 中更新 SSH 地址和公网 IP，再更新 DNS 并执行同一个 `apply`。OneCat 会复用本地保存的 gateway 身份；Caddy 在新服务器上自动重新签发公网证书。SSH host key 仍由用户按 OpenSSH 的安全提示确认，OneCat 不自动删除 `known_hosts` 记录。
 
 ## 验证
@@ -164,3 +183,4 @@ curl --fail-with-body \
 测试 harness 位于 `test/e2e/stream`，用于验证同一真实链路上的 WebSocket echo 和增量 SSE。
 
 本次 `v0.1.0` 的真实环境验收记录见 [E2E evidence](docs/evidence/onecat-v0.1.0-e2e-2026-07-20.md)。
+独立资源、多 route、显式 route delete 和无隐式删除的验收记录见 [resource lifecycle E2E evidence](docs/evidence/onecat-v0.2.0-resource-lifecycle-e2e-2026-07-20.md)。

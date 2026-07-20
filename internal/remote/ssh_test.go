@@ -49,6 +49,17 @@ func TestParseSnapshotRejectsUnexpectedDomain(t *testing.T) {
 	}
 }
 
+func TestDiscoveryScriptFiltersCNAMEsFromAddressAnswers(t *testing.T) {
+	for _, required := range []string{`+short SOA`, `NF >= 7`, `$4 == "A"`, `$4 == "AAAA"`, "+noall +answer"} {
+		if !strings.Contains(discoveryScript, required) {
+			t.Fatalf("discovery script is missing %q", required)
+		}
+	}
+	if strings.Contains(discoveryScript, "+short A \"$domain\"") {
+		t.Fatal("discovery script still treats CNAME text as an A address")
+	}
+}
+
 func TestParseSnapshotRejectsInvalidBoolean(t *testing.T) {
 	_, err := parseSnapshot("fact\tsystemd\tyes\n", nil)
 	if err == nil || !strings.Contains(err.Error(), "invalid boolean") {
