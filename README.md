@@ -1,0 +1,166 @@
+# OneCat
+
+OneCat 是一个面向短期云服务器的声明式 HTTP 网关 CLI。它把 macOS 回环地址上的 HTTP 服务通过 frp 映射到 Ubuntu 云服务器，并由 Caddy 自动申请、保存和续期公开可信 TLS 证书。
+
+用户只维护一份 `onecat.yaml`，创建和更新使用同一个命令：
+
+```bash
+onecat apply -f onecat.yaml
+```
+
+## 当前支持范围
+
+- 客户端：macOS arm64。
+- 云服务器：Ubuntu x86_64、systemd、root 或免交互 sudo SSH 用户。
+- 公网协议：HTTP 自动跳转 HTTPS；支持普通 HTTP、WebSocket 和 SSE。
+- 控制链路：frpc 直接连接声明的公网 IP，可选本机 `/etc/hosts` 别名；不使用 route domain 或应用层代理。
+- DNS：用户自行维护 A/AAAA；OneCat 从云服务器网络验证权威记录，不使用 macOS 代理 fake-IP 结果。
+- TLS：Caddy 管理公网证书；OneCat 管理 frps 内部 CA、服务证书和自动轮换。
+
+V1 不支持公开的非 HTTP TCP/UDP 服务，也不会修改 DNS、`/etc/hosts`、SSH key、`known_hosts` 或云安全组。
+V1 也不自动删除线上 route。manifest 中消失的资源只由 `diff` 报告为 `ORPHANED`，避免误删短期服务器上的服务。
+
+## 构建
+
+需要 Go 1.24 或更高版本：
+
+```bash
+make build
+./dist/onecat version
+```
+
+也可以直接运行：
+
+```bash
+go run ./cmd/onecat validate -f onecat.yaml
+```
+
+## 配置
+
+```yaml
+version: 1
+
+gateways:
+  edge-a:
+    ssh:
+      host: 203.0.113.10
+      port: 22
+      user: root
+    control:
+      port: 7000
+    public:
+      ipv4: 203.0.113.10
+    platform: debian-systemd
+
+routes:
+  web:
+    gateway: edge-a
+    domains:
+      - app.example.com
+    origin:
+      host: 127.0.0.1
+      port: 8080
+    health:
+      path: /
+      success_statuses:
+        - 200
+```
+
+示例中的 `203.0.113.10` 是文档保留地址，不能用于真实 apply。请将实际 SSH 地址、公网 IP 和域名写入本地 `onecat.yaml`；该文件默认不进入 Git。完整 contract 见 [V1 Spec](docs/spec/onecat-http-gateway-v1.md)。
+
+## 使用
+
+```bash
+# 严格校验，不访问服务器
+onecat validate -f onecat.yaml
+
+# 只读发现并显示文件、服务和声明漂移
+onecat diff -f onecat.yaml
+
+# 创建或更新，并等待真实公网 HTTPS Ready
+onecat apply -f onecat.yaml --timeout 5m
+
+# 重新读取所有实时 condition
+onecat status -f onecat.yaml
+
+# 等待指定 route 进入 Ready，最长 5 分钟
+onecat status -f onecat.yaml route/web --watch --timeout 5m
+
+# 查看远端 systemd journal 和本地 frpc 日志
+onecat logs -f onecat.yaml --lines 100 gateway/edge-a
+onecat logs -f onecat.yaml --lines 100 route/web
+```
+
+首次 apply 按以下顺序收敛：
+
+```text
+strict config + DNS/origin/owner preflight
+                  |
+                  v
+fixed release download + SHA-256 verification
+                  |
+                  v
+frps candidate -> systemd -> authenticated TLS
+                  |
+                  v
+frpc candidate -> launchd -> tunnel loopback probe
+                  |
+                  v
+Caddy candidate -> automatic HTTPS -> direct public E2E
+```
+
+任何 DNS、origin、控制别名或 owner 前置条件失败都会发生在服务修改之前。生成配置先通过真实 `frps verify`、`frpc verify`、`caddy validate` 和 systemd/LaunchAgent 语法检查。
+
+## 固定依赖
+
+| 组件 | 版本 | 来源 |
+| --- | --- | --- |
+| Caddy | `2.11.3` | `caddyserver/caddy` 官方 GitHub Release |
+| frp | `0.70.0` | `fatedier/frp` 官方 GitHub Release |
+
+发布资产 URL 和 SHA-256 固定在代码中。下载内容不匹配时立即失败，不执行安装，也不使用 `latest`。
+
+## 状态和安全
+
+macOS 状态位于：
+
+```text
+~/Library/Application Support/OneCat/
+~/Library/LaunchAgents/dev.onecat.*.plist
+~/Library/Logs/OneCat/
+```
+
+Ubuntu 上只写入 OneCat-owned 路径和 unit：
+
+```text
+/etc/onecat/
+/usr/local/lib/onecat/
+/var/lib/onecat/
+/etc/systemd/system/onecat-frps.service
+/etc/systemd/system/onecat-caddy.service
+```
+
+token、CA 私钥和 frps 私钥不会进入 manifest、Git、生成配置、命令参数或日志。Caddy 数据目录是持久状态，普通 apply、reload、服务重启和服务器重启都不会删除证书。
+
+OneCat 为每个 gateway 安装每日 reconcile LaunchAgent。内部 frps 证书有效期为 90 天，进入 30 天续期窗口后自动轮换；稳定 gateway CA 和 token 在普通 apply 中复用。
+
+更换短期云服务器时，先在 manifest 中更新 SSH 地址和公网 IP，再更新 DNS 并执行同一个 `apply`。OneCat 会复用本地保存的 gateway 身份；Caddy 在新服务器上自动重新签发公网证书。SSH host key 仍由用户按 OpenSSH 的安全提示确认，OneCat 不自动删除 `known_hosts` 记录。
+
+## 验证
+
+```bash
+make test
+```
+
+当前真实 E2E 环境可使用显式公网 IP 绕过应用层代理：
+
+```bash
+curl --fail-with-body \
+  --noproxy '*' \
+  --resolve monshunter.xyz:443:8.210.253.206 \
+  https://monshunter.xyz/
+```
+
+测试 harness 位于 `test/e2e/stream`，用于验证同一真实链路上的 WebSocket echo 和增量 SSE。
+
+本次 `v0.1.0` 的真实环境验收记录见 [E2E evidence](docs/evidence/onecat-v0.1.0-e2e-2026-07-20.md)。

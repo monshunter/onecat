@@ -1,0 +1,327 @@
+# OneCat HTTP Gateway V1 实施计划
+
+## 1. 状态与边界
+
+- 状态：V1.0 已实现并通过真实环境验收
+- 对应 Spec：`docs/spec/onecat-http-gateway-v1.md`
+- 目标 manifest：`onecat.yaml`
+- 计划日期：2026-07-20
+
+本计划记录已确认 Spec 的 Go CLI 实施顺序和完成结果。真实执行已经遵循先实现 `diff`、严格校验、owner 检查和候选配置验证，再进入云端写入的顺序；验收证据见 `docs/evidence/onecat-v0.1.0-e2e-2026-07-20.md`。
+
+## 2. 已确认技术决策
+
+### 2.1 交付形态
+
+- OneCat 使用 Go 实现。
+- V1 交付单个 macOS 可执行文件 `onecat`。
+- 首个运行目标为 `darwin/arm64`；代码结构不得阻碍后续构建 `darwin/amd64`。
+- 不要求用户安装 Python、Ansible、Docker 或常驻 OneCat daemon。
+
+### 2.2 SSH
+
+- 使用系统 `/usr/bin/ssh`，不在 V1 自行实现 SSH 协议。
+- 继承用户已有 key、SSH agent、`known_hosts` 和 host key 校验。
+- 使用参数数组调用 OpenSSH，不把 manifest 值拼接进 shell 命令。
+- 固定远程程序通过 stdin 传输；结构化数据使用严格编码，不执行用户提供的任意 shell。
+- 不全局关闭 `StrictHostKeyChecking`，不自动删除 host key。
+
+### 2.3 配置
+
+- `onecat.yaml` 是人工期望状态 owner。
+- Go typed struct 是运行时解析模型，YAML decoder 必须启用 unknown-field failure。
+- 语法校验后执行独立语义校验：资源 ID、引用、域名、端口、IP、特殊用途地址、重复 route 和 owner。
+- 不引入 Viper 或第二套自动 merge 配置。
+
+### 2.4 控制连接
+
+- `control.address` 省略时，frpc `serverAddr` 固定使用 gateway `public.ipv4`。
+- 本次测试直接使用 `8.210.253.206:7000`。
+- `monshunter.local` 只保留为人工 SSH 便利别名，不进入本次 frpc 配置。
+- frps TLS server name 从 gateway ID 派生为 `monshunter-edge.gateway.onecat.internal`。
+- 公网 route domain `monshunter.xyz` 不参与 frpc 控制地址或内部 TLS 身份推导。
+
+## 3. 2026-07-20 只读预检基线
+
+本节是实施起点快照，不是持续更新的运行状态 owner。实现和交付判断必须重新读取 live state。
+
+### 3.1 macOS
+
+| 项目 | 当前事实 |
+| --- | --- |
+| 系统 | macOS 14.5，arm64 |
+| Go | Go 1.24.5 darwin/arm64 |
+| Xcode CLI | `/Library/Developer/CommandLineTools` |
+| origin | `http://127.0.0.1:8080/` 返回 200 |
+| origin Server | `nginx/1.27.5` |
+| origin 首字节 | 约 3ms |
+| hosts alias | `monshunter.local -> 8.210.253.206` |
+| route domain 本机解析 | `monshunter.xyz -> 198.18.1.7`，属于代理 fake-IP 路径 |
+
+SSH 三轮观测结果：
+
+| 目标 | 观测耗时 |
+| --- | --- |
+| `8.210.253.206` | 约 0.30-0.46 秒 |
+| `monshunter.local` | 约 5.3-5.7 秒 |
+| `monshunter.xyz` | 约 6.1-6.3 秒 |
+
+因此本次不能仅因 `/etc/hosts` 已存在就把 `monshunter.local` 当作性能等价物。公网 IP 是当前有证据支持的控制连接 owner。
+
+### 3.2 Ubuntu gateway
+
+| 项目 | 当前事实 |
+| --- | --- |
+| 系统 | Ubuntu 24.04.4 LTS |
+| 架构 | x86_64 |
+| systemd | 255 |
+| kernel | 6.8.0-124-generic |
+| SSH | 22 同时监听 IPv4/IPv6 |
+| Caddy | 未安装，无 unit，无 `/etc/caddy` 或 `/var/lib/caddy` |
+| frps/frpc | 未安装，无 unit，无 `/etc/frp` |
+| OneCat | 无 `/etc/onecat` |
+| 80/443/7000/8080 | 当前无服务监听 |
+| UFW | inactive |
+
+当前服务器没有发现 Caddy/frp owner 冲突，适合作为 from-zero 测试目标。云安全组对 80/443/7000 的开放状态必须在服务实际监听后从公网重新验证；代理/TUN 环境下本地 `nc` 的 connect 成功不能作为证据。
+
+### 3.3 DNS
+
+| 项目 | 当前事实 |
+| --- | --- |
+| 权威 NS | `ns44.domaincontrol.com` |
+| 权威 A | `monshunter.xyz -> 8.210.253.206` |
+| 公共递归 A | `monshunter.xyz -> 8.210.253.206` |
+| AAAA | 未发现 |
+
+公网 DNS 满足当前 Spec。macOS fake-IP 结果不用于 `DNSReady`。
+
+### 3.4 apply 前预期失败
+
+- `https://monshunter.xyz` 当前 TLS 握手失败。
+- 使用 `--resolve monshunter.xyz:443:8.210.253.206 --noproxy '*'` 也失败。
+- 这是符合当前 live state 的结果：远端尚未监听 443，也未安装 Caddy，不得记录为 OneCat 缺陷或历史 PASS。
+
+## 4. Go 工程结构
+
+在确认 Go module path 后建立：
+
+```text
+cmd/onecat/
+  main.go
+internal/
+  cli/        # 命令和输出，不承载业务状态
+  config/     # 严格解析和语义校验
+  model/      # gateway、route、condition
+  runner/     # context、超时、脱敏执行
+  ssh/        # 系统 OpenSSH adapter
+  probe/      # local HTTP、DNS、TCP、TLS、HTTPS
+  render/     # frps、frpc、Caddy、systemd、launchd
+  pki/        # gateway 内部 CA 和证书生命周期
+  plan/       # desired/live diff 和执行图
+  apply/      # 分阶段收敛和回滚
+  state/      # 本地 secret/provenance/lock
+testdata/
+  config/
+  render/
+```
+
+保持 package 边界服务于独立职责；实现前不得为了目录完整创建空 package。
+
+## 5. 依赖策略
+
+- CLI subcommand 可以使用成熟且窄范围的 Cobra；不引入 Viper。
+- YAML 使用支持 strict known-fields 的稳定库。
+- 证书使用 Go 标准库 `crypto/x509`、`crypto/tls` 和 `crypto/rand`。
+- HTTP、DNS、TLS 和下载优先使用 Go 标准库。
+- SSH 通过 `os/exec` 调用系统 OpenSSH，不引入 Go SSH server/client 实现。
+- 每个依赖必须锁定版本、进入 `go.sum` 并说明不可由标准库替代的理由。
+- Caddy 和 frp 版本在首个下载器实现提交中显式锁定，并验证官方 release checksum/signature；禁止 `latest`。
+
+Go module path 已确认为 `github.com/monshunter/onecat`。当前仓库仍未配置 Git remote；这不阻塞本地实现和验证，但发布前必须配置并核对目标 remote。
+
+## 6. 里程碑
+
+### M0：本地只读 CLI 骨架（已完成）
+
+交付：
+
+- `onecat version`
+- `onecat diff -f onecat.yaml`
+- `onecat status -f onecat.yaml`
+- 严格 manifest parser 和语义校验。
+- 稳定、脱敏、可测试的文本输出和退出码。
+
+验证：
+
+- 正常 manifest 解析。
+- unknown field、重复域名、错误 gateway、非法端口和特殊用途 IP 失败。
+- `diff/status` 不写本地或远程状态。
+- Go unit tests、`go vet`、格式检查通过。
+
+### M1：当前环境 read-only discovery（已完成）
+
+交付：
+
+- macOS origin probe。
+- direct control address probe。
+- 系统 OpenSSH gateway discovery。
+- Ubuntu/architecture/systemd/port/service/owner discovery。
+- gateway 侧权威 DNS probe。
+- `ControlReady`、`DNSReady`、`OriginReady`、`GatewayReady` conditions。
+
+验证：
+
+- 对当前 `onecat.yaml` 复现本计划预检事实。
+- Mac fake-IP 不污染 DNSReady。
+- `serverAddr` 计划值必须为 `8.210.253.206`。
+- 任何输出不包含 SSH 私钥、token 或未来 PKI secret。
+
+### M2：确定性渲染和候选验证（已完成）
+
+交付：
+
+- frps/frpc TOML。
+- Caddyfile。
+- systemd unit 和 LaunchAgent plist。
+- gateway token file 引用。
+- gateway 内部 CA、frps cert 和 frpc trust 配置。
+- golden tests。
+
+验证：
+
+- 同一输入字节级稳定。
+- frpc `serverAddr=8.210.253.206`。
+- frpc `transport.tls.serverName=monshunter-edge.gateway.onecat.internal`。
+- route domain 只出现在 HTTP Host/Caddy TLS/frp HTTP proxy 语义中。
+- 候选配置分别通过对应 binary 的 `verify/validate`。
+
+### M3：云端 gateway apply（已完成）
+
+写入范围：
+
+- OneCat-owned Caddy/frps binary、配置、secret、provenance 和 systemd unit。
+- Caddy 持久数据目录。
+
+顺序：
+
+1. live owner 检查。
+2. 下载固定 binary 并验证。
+3. 上传临时文件。
+4. 远端候选配置验证。
+5. 原子替换。
+6. 启动 frps，验证 7000 和内部 TLS。
+7. Caddy 先保持不发布 route，等待 tunnel 预验证。
+
+验证：
+
+- 重复 apply 零漂移。
+- 候选失败保留旧服务。
+- 从 macOS 对真实公网 IP 验证 7000，不采信 TUN 下的裸 `nc` 假阳性。
+
+### M4：macOS frpc apply 和隧道预验证（已完成）
+
+交付：
+
+- frpc binary、配置、token、CA trust。
+- `dev.onecat.frpc.monshunter-edge` LaunchAgent。
+- launchd 启动、更新、回滚和日志。
+- 从 gateway 回环 8080 以 `Host: monshunter.xyz` 穿透到本地 origin 的真实请求。
+
+验证：
+
+- frpc 不使用 `monshunter.xyz`、`monshunter.local` 或 `transport.proxyURL` 作为默认控制路径。
+- TLS server identity 验证失败时不注册 proxy。
+- tunnel 预验证通过前不发布 Caddy route。
+
+### M5：Caddy 自动 HTTPS 和公网 E2E（已完成）
+
+交付：
+
+- Caddy route 原子 reload。
+- 自动 ACME 申请和续期 contract。
+- `TLSReady`、`HTTPSReady`。
+- `--resolve + --noproxy` 的直连公网 E2E。
+
+验证顺序：
+
+1. 真实 `monshunter.xyz` 生产证书只在最终候选全部通过后申请。
+2. HTTP 到 HTTPS 跳转。
+3. 证书 SAN、信任链和有效期。
+4. HTTPS 到 `127.0.0.1:8080` 的完整链路。
+5. WebSocket、SSE 测试。
+
+### M6：更新与恢复（已完成），自动删除（推迟）
+
+交付：
+
+- route origin 更新。
+- frpc 断开和恢复。
+- apply 中断后继续收敛。
+- 内部 PKI 无人值守轮换。
+
+推迟：
+
+- 自动删除。
+- 短期服务器 from-zero 破坏性重建演练。
+
+origin 更新、frpc 自动恢复、服务器重启恢复和配置漂移修复已经通过真实链路验证；内部 PKI 轮换已经通过可控时间的组件测试。自动删除与全新服务器破坏性演练不属于 V1.0 发布门禁；删除和凭证轮换不得由 manifest 缺项隐式触发。
+
+## 7. 执行图与回滚
+
+```text
+parse -> validate -> discover -> diff
+                             |
+                             v
+                  stage gateway candidates
+                             |
+                             v
+                  validate gateway candidates
+                             |
+                             v
+                  start frps + verify direct TLS
+                             |
+                             v
+                  stage/start frpc + verify tunnel
+                             |
+                             v
+                  reload Caddy + wait automatic TLS
+                             |
+                             v
+                  direct public HTTPS E2E -> Ready
+```
+
+每次替换都保留同 owner 的上一个有效版本。失败恢复只作用于本次 OneCat-owned 变更，不覆盖来源不明的数据。Caddy reload、frps/frpc restart、LaunchAgent 更新分别建立独立恢复点，不宣称跨 macOS、SSH、systemd 和 ACME 的数据库式事务。
+
+## 8. 测试分层
+
+| 层级 | 故障模式 |
+| --- | --- |
+| unit | config、特殊 IP、引用、状态归并、脱敏、命令参数 |
+| golden | Caddy/frp/systemd/launchd 确定性渲染 |
+| local integration | Go CLI、origin、launchd、candidate verify |
+| Ubuntu integration | systemd、文件权限、安装幂等、回滚 |
+| ACME test | 首次签发、失败重试、续期 |
+| real E2E | 真实 DNS、云服务器、frp、Caddy、TLS、macOS origin |
+
+各层只保留覆盖不同故障模式的证据。mock、render、lint 或 binary verify 不得包装成真实 E2E。
+
+## 9. 已解决 blocker 和当前边界
+
+### 9.1 已解决
+
+- Go module path 已确认为 `github.com/monshunter/onecat`。
+- 实现已切换到语义分支 `feat/http-gateway-v1`。
+- 与本任务不同 owner 的未跟踪 `.agents/` 和 `AGENTS.md` 保持未修改；后续提交不得将它们混入 OneCat CLI owner。
+
+### 9.2 非 blocker
+
+- origin 已健康。
+- Ubuntu 版本和架构受支持。
+- 服务器无现有 Caddy/frp owner 冲突。
+- 权威 DNS A 已正确，未发现 AAAA。
+- Go 工具链已安装。
+
+## 10. 实施结论
+
+M0-M5 和 M6 的非破坏性更新、恢复范围已经完成。当前 `onecat.yaml` 已恢复到 `127.0.0.1:8080`，第二次 apply 为零变更，所有 live condition 为 `True`。下一版本如要增加自动删除、更多平台或 ACME 故障注入，必须分别更新 Spec 和测试环境，不能把这些能力混入普通 apply。

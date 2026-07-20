@@ -1,0 +1,26 @@
+version: 1
+
+gateways:
+  monshunter-edge:
+    ssh:
+      host: 8.210.253.206
+      port: 22
+      user: root
+    control:
+      port: 7000
+    public:
+      ipv4: 8.210.253.206
+    platform: debian-systemd
+
+routes:
+  invalid-dns:
+    gateway: monshunter-edge
+    domains:
+      - unconfigured.monshunter.xyz
+    origin:
+      host: 127.0.0.1
+      port: 8080
+    health:
+      path: /
+      success_statuses:
+        - 200
