@@ -7,7 +7,7 @@
 - 适用版本：OneCat V1.1
 - 最后确认日期：2026-07-21
 
-本 Spec 定义 OneCat V1.1 的当前行为和验收边界。基础链路证据见 `docs/evidence/onecat-v0.1.0-e2e-2026-07-20.md`，resource lifecycle 证据见 `docs/evidence/onecat-v0.2.0-resource-lifecycle-e2e-2026-07-20.md`，生产多域名证据见 `docs/evidence/onecat-v0.2.0-multi-domain-e2e-2026-07-21.md`；超出本节支持矩阵的能力不因代码结构可扩展而视为已交付。
+本 Spec 定义 OneCat V1.1 的当前行为和验收边界。基础链路证据见 `docs/evidence/onecat-v0.1.0-e2e-2026-07-20.md`，resource lifecycle 证据见 `docs/evidence/onecat-v0.2.0-resource-lifecycle-e2e-2026-07-20.md`，生产多域名证据见 `docs/evidence/onecat-v0.2.0-multi-domain-e2e-2026-07-21.md`，Gateway 生命周期证据见 `docs/evidence/onecat-v0.2.0-gateway-lifecycle-e2e-2026-07-21.md`；超出本节支持矩阵的能力不因代码结构可扩展而视为已交付。
 
 ## 2. 目标
 
@@ -698,6 +698,7 @@ Result: READY
 - 使用同样的直连 IP、真实域名 SNI/Host 和禁用应用层 proxy 方式，对真实 WebSocket 和 SSE 测试服务验证长连接链路。
 - 停止 frpc 后观察公网失败，再恢复 frpc 并证明自动恢复。
 - 切换本地 origin 端口后重新 apply，证明只更新本地 frpc，远端 Caddy/frps 不发生无关重启；LaunchAgent 切换失败时恢复旧 frpc 配置和进程。
+- 在没有 route 的 managed state 下，对独立 Gateway resource 验证幂等 apply、非 purge delete 删除终态、身份/Caddy 数据保留和重新 apply 恢复。
 
 ### 17.4 TLS 生命周期
 
@@ -764,7 +765,7 @@ https://monshunter.xyz
 3. Go module path 为 `github.com/monshunter/onecat`。
 4. 聚合 manifest 和 Gateway/Route resource document 使用 Go typed struct 和 strict known-fields 解码；managed manifest 是成功组合状态，不是第二个人工编辑 owner。
 
-V1.1 已交付远程幂等写入、provenance、同 owner 回滚、macOS LaunchAgent、云端 systemd、内部 PKI 自动轮换、WebSocket/SSE 真实链路验证、每日无人值守 reconcile、独立 Gateway/Route、局部 upsert、显式 route delete 和 gateway delete contract。
+V1.1 已交付远程幂等写入、provenance、同 owner 回滚、macOS LaunchAgent、云端 systemd、内部 PKI 自动轮换、WebSocket/SSE 真实链路验证、每日无人值守 reconcile、独立 Gateway/Route、局部 upsert、显式 route delete，以及 gateway 非 purge delete/恢复的真实闭环。
 
 以下能力仍在当前版本边界之外：
 
@@ -772,6 +773,6 @@ V1.1 已交付远程幂等写入、provenance、同 owner 回滚、macOS LaunchA
 2. Debian、Linux 本地客户端、Intel Mac 和 ARM 云服务器。
 3. 自动修改 DNS、安全组、SSH host key 或云服务器生命周期。
 4. 多 gateway HA、跨服务器公网证书存储和异常丢失后的自动凭证轮换。
-5. 使用独立测试服务器完成真实 gateway delete/purge、ACME 故障注入、短周期续期和全新服务器重建演练。
+5. 使用独立测试服务器完成真实 gateway `--purge`、ACME 故障注入、短周期续期和全新服务器重建演练。
 
 新增能力必须先更新 Spec，不得由实现静默扩大授权范围。

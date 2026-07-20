@@ -297,6 +297,18 @@ origin 更新、frpc 自动恢复、服务器重启恢复和配置漂移修复�
 
 四条 route 的 DNS、origin、tunnel、TLS、HTTPS 和 Ready condition 均为 `True`；逐 route 的 origin/public 响应体 SHA-256 一致。route-only apply 保持远端 frps PID、Caddy PID 和 frps 配置不变，重复 apply 为零变更。完整证据见 `docs/evidence/onecat-v0.2.0-multi-domain-e2e-2026-07-21.md`。
 
+### M9：独立 Gateway apply/delete 恢复闭环（已完成）
+
+交付：
+
+- 独立 Gateway resource：`test/e2e/monshunter-gateway.yaml`。
+- Gateway-only strict validate、status、diff 和幂等 apply。
+- managed routes 为空时的真实非 purge `delete -f`。
+- 删除终态验证：远端服务、unit、binary、生成配置和监听均消失，本地运行状态与 LaunchAgent 均移除。
+- 恢复验证：Gateway ID、内部 PKI、token 和 Caddy 持久数据保持不变，重新 apply 后 Gateway Ready，重复 apply 为零变更。
+
+本轮删除前后 Caddy 持久目录均为 20 个文件、168K，内容摘要保持 `e49a6b396bb5f3146f8f9dc8eae95d40ae9da7992131f64be237ba1acc219015`。重新安装后 `frps.toml`、空 Route Caddyfile、Gateway ID、CA、frps 证书和 token 哈希均与删除前一致。完整证据见 `docs/evidence/onecat-v0.2.0-gateway-lifecycle-e2e-2026-07-21.md`。
+
 ## 7. 执行图与回滚
 
 ```text
@@ -354,4 +366,4 @@ parse -> validate -> discover -> diff
 
 ## 10. 实施结论
 
-M0-M8 已完成。当前 managed resource set 包含四条生产 route：`monshunter-web`、`monshunter-argocd`、`monshunter-ferry` 和 `monshunter-code`；它们的 live condition 均为 `True`，远端共享 frps/Caddy 进程在 route-only apply 中未重启，重复 apply 为零变更。gateway delete 的真实服务器破坏性演练和 from-zero rebuild 仍需独立临时服务器，不得在当前生产 gateway 上伪造 PASS。
+M0-M9 已完成。当前 live managed state 为独立 `monshunter-edge` Gateway 和空 route 集合；Gateway 非 purge delete 已在用户明确授权且 routes 为空的条件下完成真实删除与恢复，恢复后 `GatewayReady=True`、`ControlReady=True`、diff 为 `UNCHANGED`、重复 apply 为零变更。Gateway `--purge` 和 from-zero rebuild 仍需独立临时服务器，不得在当前 Gateway 上伪造 PASS。

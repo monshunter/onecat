@@ -186,3 +186,4 @@ curl --fail-with-body \
 本次 `v0.1.0` 的真实环境验收记录见 [E2E evidence](docs/evidence/onecat-v0.1.0-e2e-2026-07-20.md)。
 独立资源、多 route、显式 route delete 和无隐式删除的验收记录见 [resource lifecycle E2E evidence](docs/evidence/onecat-v0.2.0-resource-lifecycle-e2e-2026-07-20.md)。
 四个生产域名共享同一 gateway 的闭环验收记录见 [multi-domain E2E evidence](docs/evidence/onecat-v0.2.0-multi-domain-e2e-2026-07-21.md)。
+独立 Gateway 的幂等 apply、非 purge delete 和原身份恢复验收见 [gateway lifecycle E2E evidence](docs/evidence/onecat-v0.2.0-gateway-lifecycle-e2e-2026-07-21.md)。

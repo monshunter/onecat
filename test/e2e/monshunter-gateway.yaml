@@ -1,0 +1,14 @@
+apiVersion: onecat.dev/v1alpha1
+kind: Gateway
+metadata:
+  name: monshunter-edge
+spec:
+  ssh:
+    host: 8.210.253.206
+    port: 22
+    user: root
+  control:
+    port: 7000
+  public:
+    ipv4: 8.210.253.206
+  platform: debian-systemd
