@@ -128,6 +128,60 @@ func TestLoadNormalizesIdentityFile(t *testing.T) {
 	}
 }
 
+func TestLoadAcceptsPasswordBootstrapReference(t *testing.T) {
+	content := strings.Replace(validManifest, "      user: root", "      user: root\n      bootstrap:\n        password_env: ONECAT_EDGE_PASSWORD", 1)
+	manifest, err := loadTestManifest(t, content)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	bootstrap := manifest.Gateways["edge-a"].SSH.Bootstrap
+	if bootstrap == nil || bootstrap.PasswordEnv != "ONECAT_EDGE_PASSWORD" {
+		t.Fatalf("unexpected bootstrap: %#v", bootstrap)
+	}
+}
+
+func TestLoadRejectsInvalidPasswordBootstrap(t *testing.T) {
+	identityPath := filepath.Join(t.TempDir(), "id_ed25519")
+	if err := os.WriteFile(identityPath, []byte("test fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name   string
+		fields string
+		want   string
+	}{
+		{name: "empty", fields: "      bootstrap: {}", want: "password_env must be an environment variable name"},
+		{name: "shell expansion", fields: "      bootstrap:\n        password_env: ${ONECAT_PASSWORD}", want: "password_env must be an environment variable name"},
+		{name: "identity conflict", fields: "      identity_file: " + identityPath + "\n      bootstrap:\n        password_env: ONECAT_PASSWORD", want: "mutually exclusive"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			content := strings.Replace(validManifest, "      user: root", "      user: root\n"+test.fields, 1)
+			_, err := loadTestManifest(t, content)
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("Load() error = %v, want substring %q", err, test.want)
+			}
+		})
+	}
+}
+
+func TestManagedIdentityFileIsRuntimeOnly(t *testing.T) {
+	manifest, err := loadTestManifest(t, validManifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gateway := manifest.Gateways["edge-a"]
+	gateway.SSH.ManagedIdentityFile = "/tmp/managed-key"
+	manifest.Gateways["edge-a"] = gateway
+	data, err := manifest.MarshalGateway("edge-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "managed-key") {
+		t.Fatalf("managed identity leaked into manifest:\n%s", data)
+	}
+}
+
 func TestMarshalGatewayProducesIndependentReloadableManifest(t *testing.T) {
 	manifest := &Manifest{
 		Version: 1,

@@ -39,7 +39,11 @@ func (r *Runner) DeleteGateway(ctx context.Context, gatewayID string, gateway co
 		return err
 	}
 	stage := "/var/tmp/onecat-stage.unallocated"
+	cleanupPending := true
 	defer func() {
+		if !cleanupPending {
+			return
+		}
 		cleanupContext, cleanupCancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cleanupCancel()
 		_, _ = r.SSH.RunScript(cleanupContext, gateway, true, cleanupRemoteScript, stage, gatewayID, ownerToken)
@@ -54,6 +58,15 @@ func (r *Runner) DeleteGateway(ctx context.Context, gatewayID string, gateway co
 	}
 	if _, err := r.SSH.RunScript(deleteContext, gateway, true, deleteGatewayScript, gatewayID, ownerToken, purgeArgument); err != nil {
 		return err
+	}
+	if _, err := r.SSH.RunScript(deleteContext, gateway, true, cleanupRemoteScript, stage, gatewayID, ownerToken); err != nil {
+		return err
+	}
+	cleanupPending = false
+	if purge && gateway.SSH.Bootstrap != nil && gateway.SSH.ManagedIdentityFile != "" {
+		if _, err := r.SSH.RunScript(deleteContext, gateway, false, revokeAuthorizedKeyScript, gatewayID); err != nil {
+			return fmt.Errorf("revoke managed SSH identity: %w", err)
+		}
 	}
 	if err := removeLocalGatewayState(gatewayID, paths, purge); err != nil {
 		return err
@@ -79,7 +92,7 @@ func removeLocalGatewayState(gatewayID string, paths localstate.Paths, purge boo
 	if !purge {
 		return nil
 	}
-	for _, path := range []string{paths.Gateway, paths.Secrets, paths.StdoutLog, paths.StderrLog, paths.ReconcileLog} {
+	for _, path := range []string{paths.Gateway, paths.Secrets, paths.SSHDirectory, paths.StdoutLog, paths.StderrLog, paths.ReconcileLog} {
 		if err := os.RemoveAll(path); err != nil {
 			return fmt.Errorf("purge %s: %w", path, err)
 		}

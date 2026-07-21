@@ -22,6 +22,8 @@ func TestRemoveLocalGatewayStateRetainsIdentityUnlessPurged(t *testing.T) {
 		paths.LaunchAgent,
 		paths.ReconcileAgent,
 		paths.StdoutLog,
+		paths.SSHPrivateKey,
+		paths.SSHPublicKey,
 	} {
 		if err := localstate.AtomicWrite(path, []byte("fixture"), 0o600); err != nil {
 			t.Fatal(err)
@@ -33,6 +35,7 @@ func TestRemoveLocalGatewayStateRetainsIdentityUnlessPurged(t *testing.T) {
 	}
 	assertPathExists(t, paths.CACertificate, true)
 	assertPathExists(t, paths.Token, true)
+	assertPathExists(t, paths.SSHPrivateKey, true)
 	for _, path := range []string{paths.FRPCConfig, paths.ManagedManifest, paths.Provenance, paths.LaunchAgent, paths.ReconcileAgent} {
 		assertPathExists(t, path, false)
 	}
@@ -42,6 +45,7 @@ func TestRemoveLocalGatewayStateRetainsIdentityUnlessPurged(t *testing.T) {
 	}
 	assertPathExists(t, paths.Gateway, false)
 	assertPathExists(t, paths.Secrets, false)
+	assertPathExists(t, paths.SSHDirectory, false)
 	assertPathExists(t, paths.StdoutLog, false)
 }
 

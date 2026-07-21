@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/monshunter/onecat/internal/config"
 )
 
 func TestParseSnapshot(t *testing.T) {
@@ -145,5 +147,49 @@ func TestDiscoveryScriptPassesShellSyntax(t *testing.T) {
 	command.Stdin = strings.NewReader(discoveryScript)
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("discovery shell syntax: %v: %s", err, output)
+	}
+}
+
+func TestExplicitIdentityForcesIdentitiesOnly(t *testing.T) {
+	gateway := config.Gateway{SSH: config.SSH{Host: "203.0.113.10", Port: 22, User: "root", ManagedIdentityFile: "/tmp/managed-key"}}
+	args := strings.Join(sshArguments(gateway, false, "true"), " ")
+	if !strings.Contains(args, "IdentitiesOnly=yes -i /tmp/managed-key") {
+		t.Fatalf("ssh arguments do not pin the managed identity: %s", args)
+	}
+}
+
+func TestPasswordBootstrapArgumentsAndEnvironmentDoNotExposeConfiguredVariable(t *testing.T) {
+	t.Setenv("ONECAT_TEST_PASSWORD", "top-secret")
+	gateway := config.Gateway{SSH: config.SSH{
+		Host: "203.0.113.10", Port: 22, User: "root",
+		Bootstrap: &config.SSHBootstrap{PasswordEnv: "ONECAT_TEST_PASSWORD"},
+	}}
+	args := strings.Join(passwordSSHArguments(gateway, "true"), " ")
+	for _, required := range []string{"BatchMode=no", "StrictHostKeyChecking=yes", "PreferredAuthentications=password", "PubkeyAuthentication=no", "NumberOfPasswordPrompts=1"} {
+		if !strings.Contains(args, required) {
+			t.Fatalf("password SSH arguments are missing %q: %s", required, args)
+		}
+	}
+	if strings.Contains(args, "top-secret") {
+		t.Fatal("password leaked into SSH arguments")
+	}
+	environment := passwordSSHEnvironment(gateway, "/onecat", "top-secret")
+	joined := strings.Join(environment, "\n")
+	if strings.Contains(joined, "ONECAT_TEST_PASSWORD=") {
+		t.Fatal("configured password variable was inherited by the SSH child")
+	}
+	for _, required := range []string{askPassModeEnv + "=1", askPassSecretEnv + "=top-secret", "SSH_ASKPASS=/onecat", "SSH_ASKPASS_REQUIRE=force"} {
+		if !strings.Contains(joined, required) {
+			t.Fatalf("askpass environment is missing %q", required)
+		}
+	}
+}
+
+func TestWriteAskPassIfRequested(t *testing.T) {
+	t.Setenv(askPassModeEnv, "1")
+	t.Setenv(askPassSecretEnv, "secret")
+	var output bytes.Buffer
+	if !WriteAskPassIfRequested(&output) || output.String() != "secret\n" {
+		t.Fatalf("unexpected askpass output %q", output.String())
 	}
 }

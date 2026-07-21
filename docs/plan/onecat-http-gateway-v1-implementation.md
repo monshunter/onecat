@@ -2,7 +2,7 @@
 
 ## 1. 状态与边界
 
-- 状态：V1.1 resource lifecycle 已实现并通过真实环境验收
+- 状态：V1.2 Gateway 专用 SSH identity 与 `~/.onecat` 根目录已完成
 - 对应 Spec：`docs/spec/onecat-http-gateway-v1.md`
 - 目标资源：独立 `Gateway`/`Route` resource document；兼容原聚合 manifest
 - 计划日期：2026-07-21
@@ -25,6 +25,9 @@
 - 使用参数数组调用 OpenSSH，不把 manifest 值拼接进 shell 命令。
 - 固定远程程序通过 stdin 传输；结构化数据使用严格编码，不执行用户提供的任意 shell。
 - 不全局关闭 `StrictHostKeyChecking`，不自动删除 host key。
+- `ssh.bootstrap.password_env` 只用于首次登录；密码值不进入 manifest、日志或 argv。
+- 首次 apply 在 `~/.onecat/.ssh/<gateway-id>/` 生成 Gateway 专用 Ed25519 key，只把带 owner 标记和转发限制的公钥写入远端 `authorized_keys`。
+- 新 key 独立复连和 `sudo -n` 验证成功后才进入 discovery；后续所有操作强制使用该 key 和 `IdentitiesOnly=yes`，不回退密码。
 
 ### 2.3 配置
 
@@ -309,6 +312,25 @@ origin 更新、frpc 自动恢复、服务器重启恢复和配置漂移修复�
 
 本轮删除前后 Caddy 持久目录均为 20 个文件、168K，内容摘要保持 `e49a6b396bb5f3146f8f9dc8eae95d40ae9da7992131f64be237ba1acc219015`。重新安装后 `frps.toml`、空 Route Caddyfile、Gateway ID、CA、frps 证书和 token 哈希均与删除前一致。完整证据见 `docs/evidence/onecat-v0.2.0-gateway-lifecycle-e2e-2026-07-21.md`。
 
+### M10：Gateway 密码 bootstrap 与统一本地根目录（已完成）
+
+交付：
+
+- 默认工作根目录从 macOS Application Support/Logs 分散路径统一为 `~/.onecat`；LaunchAgent plist 仍位于系统要求的 `~/Library/LaunchAgents`。
+- `ssh.bootstrap.password_env` strict schema、与 `identity_file` 互斥校验及 secret 脱敏。
+- Gateway 专用 Ed25519 key 的安全生成、远端 authorized key 原子幂等安装、key 复连验证和失败回滚。
+- 普通 SSH 操作强制使用托管 key；每日 reconcile 不继承、不保存 bootstrap 密码。
+- 普通 delete 保留 SSH identity；`--purge` 的精确 owner 撤销和本地清理。
+- 当前开发机旧 OneCat 根目录做一次受控迁移；不保留两个可写状态 owner。
+
+真实验收目标：
+
+- Gateway `ttyysoso-edge`：`root@47.238.101.14:22`，密码变量名 `TTYYSOSO_PASS`。
+- Route `ttyysoso-web`：`ttyysoso.shop -> http://127.0.0.1:8025`。
+- 首次 apply 必须由密码 bootstrap 成功切换为 `~/.onecat/.ssh/ttyysoso-edge/id_ed25519`；移除命令环境中的密码后，status/diff/reconcile 等价执行和重复 apply 必须成功。
+- 公网 HTTP 308、受信任 TLS、SAN、HTTPS 响应与 origin 第一跳状态/响应体一致，且重复 apply 为 `0 changed / READY`。
+- 独立 Gateway/Route 普通 delete 后确认远端组件和本地运行投影消失但 identity/authorized key 保留，再 apply 恢复并重新达到 READY；不把未执行的 `--purge` 记录为 PASS。
+
 ## 7. 执行图与回滚
 
 ```text
@@ -366,4 +388,4 @@ parse -> validate -> discover -> diff
 
 ## 10. 实施结论
 
-M0-M9 已完成。当前 live managed state 为独立 `monshunter-edge` Gateway 和空 route 集合；Gateway 非 purge delete 已在用户明确授权且 routes 为空的条件下完成真实删除与恢复，恢复后 `GatewayReady=True`、`ControlReady=True`、diff 为 `UNCHANGED`、重复 apply 为零变更。Gateway `--purge` 和 from-zero rebuild 仍需独立临时服务器，不得在当前 Gateway 上伪造 PASS。
+M0-M10 已完成。当前 live managed state 包含恢复后的 `monshunter-edge`，以及通过密码 bootstrap 创建并恢复后的 `ttyysoso-edge`/`ttyysoso-web`；后者最终所有 readiness condition 为 `True`、diff 为 `UNCHANGED`、重复 apply 为零变更。`ttyysoso-edge` 的普通 cascade delete 已证明远端运行投影会消失而专用 SSH identity、owner 公钥、内部 PKI、token 与 Caddy 数据保持不变，重新 apply 全程无需密码并恢复 `READY`。完整证据见 `docs/evidence/onecat-v0.3.0-password-bootstrap-e2e-2026-07-21.md`。真实 Gateway `--purge`、ACME 故障注入、短周期续期和 from-zero rebuild 仍需独立授权与环境，不得在当前 Gateway 上伪造 PASS。

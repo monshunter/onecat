@@ -101,6 +101,9 @@ func (r *Runner) Apply(ctx context.Context, manifest *config.Manifest, timeout t
 	}
 	applyContext, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	if err := r.prepareSSHIdentities(applyContext, manifest); err != nil {
+		return err
+	}
 
 	inspector := discovery.New(r.SSH)
 	initial := inspector.Inspect(applyContext, manifest)

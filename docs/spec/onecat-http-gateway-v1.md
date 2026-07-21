@@ -3,11 +3,11 @@
 ## 1. 文档状态
 
 - 状态：已确认
-- 实施状态：`v0.2.0` resource lifecycle 已实现并通过当前目标环境验收
-- 适用版本：OneCat V1.1
+- 实施状态：V1.2 Gateway 专用 SSH identity 与 `~/.onecat` 本地根目录已实施并完成真实验收
+- 适用版本：OneCat V1.2
 - 最后确认日期：2026-07-21
 
-本 Spec 定义 OneCat V1.1 的当前行为和验收边界。基础链路证据见 `docs/evidence/onecat-v0.1.0-e2e-2026-07-20.md`，resource lifecycle 证据见 `docs/evidence/onecat-v0.2.0-resource-lifecycle-e2e-2026-07-20.md`，生产多域名证据见 `docs/evidence/onecat-v0.2.0-multi-domain-e2e-2026-07-21.md`，Gateway 生命周期证据见 `docs/evidence/onecat-v0.2.0-gateway-lifecycle-e2e-2026-07-21.md`；超出本节支持矩阵的能力不因代码结构可扩展而视为已交付。
+本 Spec 定义 OneCat V1.2 的当前行为和验收边界。基础链路证据见 `docs/evidence/onecat-v0.1.0-e2e-2026-07-20.md`，resource lifecycle 证据见 `docs/evidence/onecat-v0.2.0-resource-lifecycle-e2e-2026-07-20.md`，生产多域名证据见 `docs/evidence/onecat-v0.2.0-multi-domain-e2e-2026-07-21.md`，Gateway 生命周期证据见 `docs/evidence/onecat-v0.2.0-gateway-lifecycle-e2e-2026-07-21.md`，密码 bootstrap 与统一本地根目录证据见 `docs/evidence/onecat-v0.3.0-password-bootstrap-e2e-2026-07-21.md`；超出本节支持矩阵的能力不因代码结构可扩展而视为已交付。
 
 ## 2. 目标
 
@@ -37,7 +37,7 @@ onecat delete -f route.yaml
 - 控制端和本地服务端：macOS 14，`arm64`。
 - 云服务器：Ubuntu 24.04 LTS，使用 systemd。
 - 云服务器 CPU：`amd64`。
-- 远程管理：OpenSSH，使用 SSH key；远程用户为 `root` 或具备免交互 sudo 权限的用户。
+- 远程管理：系统 OpenSSH；稳态使用 SSH key。可使用用户已有 key，也可用本地环境变量提供一次性账户密码，引导 OneCat 为逻辑 Gateway 生成并安装专用 key；远程用户为 `root` 或具备免交互 sudo 权限的用户。
 - 公网服务协议：HTTP、WebSocket、SSE，经 Caddy 强制提供 HTTPS。
 - 域名：显式列出的普通域名；一条 route 可拥有多个域名。
 - 网关：支持多逻辑 gateway；一个 gateway 可独立安装并承载多条 route，一条 route 只归属一个 gateway。
@@ -87,6 +87,10 @@ OneCat 不维护需要人工同步的 `status.yaml`。`status` 和 `apply` 的�
 ### 4.6 控制连接的网络路径与身份解耦
 
 公网 route domain 只拥有公网 DNS、HTTP Host 和 Caddy TLS 语义。frpc 控制连接的网络地址默认使用 gateway 公网 IP，frps TLS 身份由 gateway 逻辑 ID 独立派生。系统不得因为复用一个字符串方便，就让公网域名解析、macOS 代理策略和隧道身份重新耦合。
+
+### 4.7 密码只引导 Gateway 专用 SSH identity
+
+`ssh.bootstrap.password_env` 只声明一次性 bootstrap 密码所在的本地环境变量名称，不保存密码值。OneCat 按名称从本地运行环境直接读取变量，调用命令不要求内联 `export`。首次 apply 在本地生成逻辑 Gateway 专用 Ed25519 key，使用密码登录安装带 owner 标记的公钥，再以新 key 建立独立连接并验证权限。只有 key 复连成功后才能继续普通 discovery/apply；后续命令和无人值守 reconcile 必须使用 `~/.onecat/.ssh/<gateway-id>/id_ed25519`，不得继续依赖密码或静默回退。
 
 ## 5. 系统架构
 
@@ -160,6 +164,8 @@ spec:
     host: 203.0.113.10
     port: 22
     user: root
+    bootstrap:
+      password_env: ONECAT_EDGE_A_SSH_PASSWORD
   control:
     port: 7000
   public:
@@ -243,6 +249,7 @@ routes:
 | `ssh.port` | 否 | 默认 22 |
 | `ssh.user` | 是 | `root` 或具备免交互 sudo 的用户 |
 | `ssh.identity_file` | 否 | macOS 本地 SSH 私钥路径；省略时使用 OpenSSH 默认解析 |
+| `ssh.bootstrap.password_env` | 否 | 一次性 bootstrap 密码所在的本地环境变量名称；值本身不得进入 manifest |
 | `control.address` | 否 | frpc 实际连接地址；默认使用 `public.ipv4`，也可使用公网 IP 或 macOS 本地直连别名 |
 | `control.port` | 否 | 默认 7000 |
 | `public.ipv4` | 是 | 该 gateway 当前公网 IPv4 |
@@ -257,6 +264,9 @@ routes:
 - 公网 route domain 即使在 macOS 上被代理解析为 fake IP，也不得自动成为 frpc `serverAddr`。
 - frps TLS 身份名称不由 `control.address` 决定。OneCat 必须从 gateway ID 确定性生成独立内部名称，例如 `edge-a.gateway.onecat.internal`，并将其写入 frps 证书 SAN 和 frpc `transport.tls.serverName`。
 - `ssh.identity_file` 展开后必须位于本地文件系统，且不得由 OneCat 修改。
+- `ssh.identity_file` 与 `ssh.bootstrap` 互斥。前者使用用户自管 identity；后者生成并管理 Gateway 专用 identity；两者都省略时沿用系统 OpenSSH 默认解析。
+- `ssh.bootstrap.password_env` 必须是合法环境变量名。`validate` 只验证名称；首次 apply 需要 bootstrap 时才读取变量值，缺失或空值必须失败。
+- 专用 identity 已存在时，`ssh.bootstrap.password_env` 不再是运行前置条件。专用 key 认证失败必须显式报告，不得自动回退密码；修复或轮换需要独立显式操作。
 - 声明 `public.ipv6` 时，云端和安全组必须真实支持 IPv6；未声明时，所有相关域名都不得存在 AAAA 记录。
 
 ### 6.4 route 字段
@@ -284,7 +294,11 @@ routes:
 ### 7.1 macOS 路径
 
 ```text
-~/Library/Application Support/OneCat/
+~/.onecat/
+├── .ssh/
+│   └── edge-a/
+│       ├── id_ed25519
+│       └── id_ed25519.pub
 ├── bin/
 │   └── frpc
 ├── gateways/
@@ -295,19 +309,21 @@ routes:
 │   └── edge-a/
 │       ├── frp.token
 │       └── gateway-ca.key
-└── state/
-    └── locks/
+├── state/
+│   └── locks/
+└── logs/
+    ├── frpc-edge-a.stdout.log
+    ├── frpc-edge-a.stderr.log
+    └── reconcile-edge-a.log
 
 ~/Library/LaunchAgents/
 └── dev.onecat.frpc.edge-a.plist
 
-~/Library/Logs/OneCat/
-├── frpc-edge-a.stdout.log
-└── frpc-edge-a.stderr.log
 ```
 
 ### 7.2 权限与日志
 
+- `~/.onecat` 是 OneCat 唯一本地工作根目录；OneCat-owned binary、cache、Gateway 投影、secret、state 和日志都从该根目录派生。`~/Library/LaunchAgents` 仅保留 launchd 要求的 plist 投影。
 - token 和私钥必须为当前用户所有，权限不高于 `0600`。
 - 包含 secret 的目录权限不高于 `0700`。
 - 日志、错误、diff、命令行和进程参数不得包含 token 或私钥内容。
@@ -317,6 +333,7 @@ routes:
 ### 7.3 资源身份
 
 - gateway 首次成功创建时生成 token 和隧道 TLS 身份。
+- `ssh.bootstrap` gateway 在首次远程 discovery 前生成并安装专用 SSH identity；私钥只保存在本地，远端只保存受限公钥。
 - 普通 `apply` 必须复用既有身份，不得无故轮换。
 - 物理服务器正常替换时恢复同一逻辑 gateway 身份。
 - 服务器非正常丢失并可能泄露磁盘时，必须由显式凭证轮换流程处理；普通 `apply` 不得假装旧凭证仍可信。
@@ -381,8 +398,9 @@ onecat logs -f onecat.yaml route/monshunter-web
 1. 严格解析 manifest。
 2. 校验资源引用、域名唯一性、端口范围和平台。
 3. 获取每个目标 gateway 的本地 apply 锁。
-4. 建立 SSH 连接后获取远程 apply 锁。
-5. 发现现有安装、版本、配置 owner 和服务状态。
+4. 若声明 `ssh.bootstrap` 且专用 identity 尚不存在，则在锁内生成候选 key、读取声明的密码环境变量、安装带 Gateway owner 标记的公钥，并使用新 key 独立复连验证；失败时撤销本次新增公钥和候选本地 key。
+5. 使用用户显式 identity、已验证的 Gateway 专用 identity 或系统 OpenSSH 默认 identity 建立 SSH 连接，再获取远程 apply 锁。
+6. 发现现有安装、版本、配置 owner 和服务状态。
 
 任一步失败都不得开始生成证书或修改服务。
 
@@ -603,7 +621,8 @@ Result: READY
 
 - 存在 route 时默认拒绝；`--cascade` 按 route 后 gateway 的顺序执行。
 - 远端只清理 owner ID 匹配的 OneCat systemd unit、配置和 binary。
-- 普通删除保留 gateway identity 和 Caddy 数据，以支持误操作恢复；`--purge` 才清理这些不可重建或重建代价较高的状态。
+- 普通删除保留 gateway identity、Gateway 专用 SSH key、远端带 owner 标记的 authorized key 和 Caddy 数据，以支持误操作恢复，并明确报告保留状态。
+- `--purge` 在完成其他远端清理和临时目录清理后，最后撤销精确匹配的 OneCat-owned authorized key；确认远端撤销成功后才删除本地专用 SSH key 和其他 retained identity。
 - 物理服务器或 SSH 不可达时不得谎报删除成功；本地状态保持可重试。
 
 ## 13. 所有权和漂移
@@ -620,6 +639,10 @@ Result: READY
 | 失败 | 必须行为 |
 | --- | --- |
 | manifest 无效 | 修改前失败 |
+| bootstrap 密码环境变量缺失 | 远端和 managed state 修改前失败，只清理未提交的本地候选 key |
+| 密码登录或 host key 验证失败 | 不安装公钥，不回退或关闭 host key 验证 |
+| 公钥安装后专用 key 复连失败 | 撤销本次 OneCat-owned authorized key，删除候选 key，不进入 discovery |
+| 已托管专用 key 认证失败 | 明确失败，不静默回退密码 |
 | control address 解析为 fake IP 或错误 IP | 修改前失败，不启动 frpc |
 | 直连 7000 不可达 | 不启动或切换 frpc，不回退到公网 route 域名 |
 | DNS 不正确 | ACME 和 route 发布前失败 |
@@ -639,7 +662,7 @@ Result: READY
 
 ## 15. 安全要求
 
-- 不在 Git、manifest、日志、diff、进程参数或错误消息中暴露 secret。
+- 不在 Git、manifest、managed state、日志、diff、进程参数或错误消息中暴露 secret；bootstrap 环境变量值只可进入当前 OneCat/受控 askpass 进程环境，不得传给远端命令。
 - 下载固定版本并验证 checksum；不得运行未固定的 `latest` 下载结果。
 - Caddy admin API、frps Dashboard 和 frpc Admin UI 默认关闭或仅限回环；V1 不依赖它们完成远程管理。
 - 7000 必须使用 TLS、服务器身份验证和 token authentication。
@@ -647,7 +670,9 @@ Result: READY
 - 内部 TLS server name 必须由 gateway 逻辑身份派生，不能依赖公网 route domain 的 DNS 结果。
 - 云端 8080 必须只监听回环地址。
 - SSH 不得关闭 host key 验证；服务器替换导致 host key 改变时必须明确报告。
-- 不自动修改 SSH 私钥、`~/.ssh/config` 或 `known_hosts` 中来源不明的记录。
+- bootstrap 只能修改登录用户 `authorized_keys` 中带精确 `onecat:gateway=<id>` owner 标记的行；写入必须幂等、原子并保留所有其他内容。公钥必须禁止 PTY、agent/X11/端口转发和 user rc。
+- 不自动修改用户已有 SSH 私钥、`~/.ssh/config` 或 `known_hosts` 中来源不明的记录。
+- 专用私钥必须使用 Ed25519、无交互 passphrase、目录 `0700`、文件 `0600`；无人值守能力依赖 macOS 磁盘加密和本地用户权限边界。
 - frpc 只允许访问 manifest 声明的 macOS 回环 origin。
 - Caddy 必须保留原始 Host，并设置正确的代理协议头；应用如需信任代理头，应只信任当前受控链路。
 - 异常丢失的 gateway 视为可能泄露 token 和私钥，凭证轮换是恢复完成条件之一。
@@ -680,10 +705,13 @@ Result: READY
 - 生成的 frps/frpc 配置分别通过 `frps verify` 和 `frpc verify`。
 - LaunchAgent 和 systemd unit 通过各自的语法和加载检查。
 - 所有 secret 输出路径和日志通过泄露扫描。
+- schema 拒绝 `identity_file` 与 `bootstrap` 同时存在、非法环境变量名和空 bootstrap；managed manifest 只保存环境变量名。
+- bootstrap 远端脚本和 OpenSSH 参数通过组件测试，密码不出现在 argv、输出或生成文件中。
 
 ### 17.2 幂等和漂移
 
 - 从干净、受支持的云服务器首次 apply 成功。
+- 密码首次登录安装专用 key 后，删除密码环境变量仍可完成 status、diff、重复 apply 和每日 reconcile 等价执行。
 - 紧接着第二次 apply 报告零配置变更。
 - 手工修改 OneCat-owned 生成文件后，`diff` 能发现，apply 能从 manifest 恢复。
 - 非 OneCat 管理的既有 Caddy/frp 部署触发所有权冲突，不被覆盖。
@@ -699,6 +727,7 @@ Result: READY
 - 停止 frpc 后观察公网失败，再恢复 frpc 并证明自动恢复。
 - 切换本地 origin 端口后重新 apply，证明只更新本地 frpc，远端 Caddy/frps 不发生无关重启；LaunchAgent 切换失败时恢复旧 frpc 配置和进程。
 - 在没有 route 的 managed state 下，对独立 Gateway resource 验证幂等 apply、非 purge delete 删除终态、身份/Caddy 数据保留和重新 apply 恢复。
+- 在独立临时 Gateway 上验证密码 bootstrap、远端 authorized key owner 标记、本地专用 key 权限、强制 `IdentitiesOnly` key 认证以及普通 delete 保留/恢复语义；只有显式授权时才执行真实 `--purge` 撤销。
 
 ### 17.4 TLS 生命周期
 
@@ -725,10 +754,11 @@ Result: READY
 目标：
 
 - SSH 可通过声明的 gateway 地址访问短期云服务器。
-- `monshunter.xyz` 是用户已绑定并自行管理 DNS 的测试域名；apply 前其 A/AAAA 必须指向该 gateway。
-- `monshunter.xyz` 只作为公网 route 域名和 Caddy 自动 TLS 身份，不作为 frpc 默认 `serverAddr`。
+- `ttyysoso.shop` 是用户已绑定并自行管理 DNS 的测试域名；apply 前其 A/AAAA 必须指向 `47.238.101.14`。
+- `ttyysoso.shop` 只作为公网 route 域名和 Caddy 自动 TLS 身份，不作为 frpc 默认 `serverAddr`。
 - frpc 默认直连 gateway `public.ipv4:7000`；如果 manifest 显式填写 macOS 本地别名，该别名必须解析到同一公网 IP。
-- macOS 本地服务监听 `127.0.0.1:8080`。
+- 首次 SSH 使用 `root` 和 `ssh.bootstrap.password_env=TTYYSOSO_PASS`，成功后只使用 `~/.onecat/.ssh/ttyysoso-edge/id_ed25519`。
+- macOS 本地服务监听 `127.0.0.1:8025`。
 
 期望操作：
 
@@ -739,7 +769,7 @@ onecat apply -f onecat.yaml
 完成条件：
 
 ```text
-https://monshunter.xyz
+https://ttyysoso.shop
 ```
 
 能够通过公开可信 TLS 访问 macOS 本地服务；证书申请、保存和续期均由 Caddy 自动完成；重复 apply 无额外配置变更。
@@ -761,11 +791,12 @@ https://monshunter.xyz
 已确认的实施决策：
 
 1. OneCat CLI 使用 Go 实现并交付为 macOS 单二进制。
-2. OneCat 调用系统 OpenSSH，继承用户当前 SSH key、agent、`known_hosts` 和连接安全语义，不在 V1 自行实现 SSH 协议栈。
+2. OneCat 调用系统 OpenSSH，继承 `known_hosts` 和 host key 校验语义，不自行实现 SSH 协议栈；可使用用户 identity，或通过一次性密码 bootstrap 安装 OneCat 托管的 Gateway 专用 key。
 3. Go module path 为 `github.com/monshunter/onecat`。
 4. 聚合 manifest 和 Gateway/Route resource document 使用 Go typed struct 和 strict known-fields 解码；managed manifest 是成功组合状态，不是第二个人工编辑 owner。
+5. `~/.onecat` 是唯一默认工作根目录；平台要求的 `~/Library/LaunchAgents` plist 是外部投影，不是第二状态根。
 
-V1.1 已交付远程幂等写入、provenance、同 owner 回滚、macOS LaunchAgent、云端 systemd、内部 PKI 自动轮换、WebSocket/SSE 真实链路验证、每日无人值守 reconcile、独立 Gateway/Route、局部 upsert、显式 route delete，以及 gateway 非 purge delete/恢复的真实闭环。
+V1.2 已交付远程幂等写入、provenance、同 owner 回滚、macOS LaunchAgent、云端 systemd、内部 PKI 自动轮换、WebSocket/SSE 真实链路验证、每日无人值守 reconcile、独立 Gateway/Route、局部 upsert、显式 route delete、gateway 非 purge delete/恢复、`~/.onecat` 统一本地根目录，以及密码 bootstrap 后强制使用 Gateway 专用 SSH identity 的真实闭环。验收环境最终保持 `ttyysoso-edge`/`ttyysoso-web` 为 `READY`。
 
 以下能力仍在当前版本边界之外：
 

@@ -3,10 +3,48 @@ package localstate
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/monshunter/onecat/internal/config"
 )
+
+func TestForHomeUsesOneCatRoot(t *testing.T) {
+	home := "/Users/test"
+	paths := ForHome(home, "edge-a")
+	if paths.Root != filepath.Join(home, ".onecat") {
+		t.Fatalf("Root = %q", paths.Root)
+	}
+	if paths.SSHPrivateKey != filepath.Join(home, ".onecat", ".ssh", "edge-a", "id_ed25519") {
+		t.Fatalf("SSHPrivateKey = %q", paths.SSHPrivateKey)
+	}
+	if !strings.HasPrefix(paths.ReconcileLog, paths.Root+string(filepath.Separator)) {
+		t.Fatalf("ReconcileLog = %q, want under %q", paths.ReconcileLog, paths.Root)
+	}
+}
+
+func TestResolveManagedIdentityFiles(t *testing.T) {
+	home := t.TempDir()
+	paths := ForHome(home, "edge-a")
+	if err := paths.EnsureDirectories(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.SSHPrivateKey, []byte("private"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.SSHPublicKey, []byte("public"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	manifest := &config.Manifest{Version: 1, Gateways: map[string]config.Gateway{
+		"edge-a": {SSH: config.SSH{Bootstrap: &config.SSHBootstrap{PasswordEnv: "ONECAT_PASSWORD"}}},
+	}, Routes: map[string]config.Route{}}
+	if err := ResolveManagedIdentityFiles(home, manifest); err != nil {
+		t.Fatal(err)
+	}
+	if got := manifest.Gateways["edge-a"].SSH.ManagedIdentityFile; got != paths.SSHPrivateKey {
+		t.Fatalf("ManagedIdentityFile = %q", got)
+	}
+}
 
 func TestAtomicWriteRejectsSymlink(t *testing.T) {
 	directory := t.TempDir()

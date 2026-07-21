@@ -38,10 +38,13 @@ type Paths struct {
 	StdoutLog         string
 	StderrLog         string
 	ReconcileLog      string
+	SSHDirectory      string
+	SSHPrivateKey     string
+	SSHPublicKey      string
 }
 
 func LoadManagedManifests(home string) (*config.Manifest, error) {
-	stateDirectory := filepath.Join(home, "Library", "Application Support", "OneCat", "state", "manifests")
+	stateDirectory := filepath.Join(home, ".onecat", "state", "manifests")
 	entries, err := os.ReadDir(stateDirectory)
 	if errors.Is(err, os.ErrNotExist) {
 		return &config.Manifest{Version: config.CurrentVersion, Gateways: map[string]config.Gateway{}, Routes: map[string]config.Route{}}, nil
@@ -95,8 +98,9 @@ type lockOwner struct {
 }
 
 func ForHome(home, gatewayID string) Paths {
-	root := filepath.Join(home, "Library", "Application Support", "OneCat")
+	root := filepath.Join(home, ".onecat")
 	state := filepath.Join(root, "state")
+	sshDirectory := filepath.Join(root, ".ssh", gatewayID)
 	return Paths{
 		Root:              root,
 		Cache:             filepath.Join(root, "cache"),
@@ -117,10 +121,37 @@ func ForHome(home, gatewayID string) Paths {
 		Lock:              filepath.Join(state, "locks", gatewayID),
 		LaunchAgent:       filepath.Join(home, "Library", "LaunchAgents", "dev.onecat.frpc."+gatewayID+".plist"),
 		ReconcileAgent:    filepath.Join(home, "Library", "LaunchAgents", "dev.onecat.reconcile."+gatewayID+".plist"),
-		StdoutLog:         filepath.Join(home, "Library", "Logs", "OneCat", "frpc-"+gatewayID+".stdout.log"),
-		StderrLog:         filepath.Join(home, "Library", "Logs", "OneCat", "frpc-"+gatewayID+".stderr.log"),
-		ReconcileLog:      filepath.Join(home, "Library", "Logs", "OneCat", "reconcile-"+gatewayID+".log"),
+		StdoutLog:         filepath.Join(root, "logs", "frpc-"+gatewayID+".stdout.log"),
+		StderrLog:         filepath.Join(root, "logs", "frpc-"+gatewayID+".stderr.log"),
+		ReconcileLog:      filepath.Join(root, "logs", "reconcile-"+gatewayID+".log"),
+		SSHDirectory:      sshDirectory,
+		SSHPrivateKey:     filepath.Join(sshDirectory, "id_ed25519"),
+		SSHPublicKey:      filepath.Join(sshDirectory, "id_ed25519.pub"),
 	}
+}
+
+func ResolveManagedIdentityFiles(home string, manifest *config.Manifest) error {
+	for _, gatewayID := range manifest.GatewayIDs() {
+		gateway := manifest.Gateways[gatewayID]
+		if gateway.SSH.Bootstrap == nil {
+			continue
+		}
+		paths := ForHome(home, gatewayID)
+		privateInfo, privateErr := os.Stat(paths.SSHPrivateKey)
+		publicInfo, publicErr := os.Stat(paths.SSHPublicKey)
+		if errors.Is(privateErr, os.ErrNotExist) && errors.Is(publicErr, os.ErrNotExist) {
+			continue
+		}
+		if privateErr != nil || publicErr != nil || !privateInfo.Mode().IsRegular() || !publicInfo.Mode().IsRegular() {
+			return fmt.Errorf("gateway %q managed SSH identity is incomplete", gatewayID)
+		}
+		if privateInfo.Mode().Perm()&0o077 != 0 {
+			return fmt.Errorf("gateway %q managed SSH private key permissions must not exceed 0600", gatewayID)
+		}
+		gateway.SSH.ManagedIdentityFile = paths.SSHPrivateKey
+		manifest.Gateways[gatewayID] = gateway
+	}
+	return nil
 }
 
 func (p Paths) EnsureDirectories() error {
@@ -128,16 +159,18 @@ func (p Paths) EnsureDirectories() error {
 		path string
 		mode os.FileMode
 	}{
-		{p.Root, 0o755},
+		{p.Root, 0o700},
 		{p.Cache, 0o755},
 		{p.Bin, 0o755},
 		{p.Gateway, 0o700},
 		{p.Secrets, 0o700},
+		{filepath.Dir(p.SSHDirectory), 0o700},
+		{p.SSHDirectory, 0o700},
 		{filepath.Join(p.State, "locks"), 0o700},
 		{filepath.Dir(p.ManagedManifest), 0o700},
 		{filepath.Dir(p.Provenance), 0o700},
 		{filepath.Dir(p.LaunchAgent), 0o755},
-		{filepath.Dir(p.StdoutLog), 0o755},
+		{filepath.Dir(p.StdoutLog), 0o700},
 	}
 	for _, directory := range directories {
 		if err := os.MkdirAll(directory.path, directory.mode); err != nil {

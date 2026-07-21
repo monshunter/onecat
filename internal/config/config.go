@@ -20,6 +20,7 @@ var (
 	resourceIDPattern  = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$`)
 	domainLabelPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$`)
 	userPattern        = regexp.MustCompile(`^[a-z_][a-z0-9_-]*$`)
+	environmentPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 	reservedIPv4 = mustPrefixes(
 		"0.0.0.0/8",
@@ -61,10 +62,23 @@ type Gateway struct {
 }
 
 type SSH struct {
-	Host         string `yaml:"host"`
-	Port         int    `yaml:"port,omitempty"`
-	User         string `yaml:"user"`
-	IdentityFile string `yaml:"identity_file,omitempty"`
+	Host                string        `yaml:"host"`
+	Port                int           `yaml:"port,omitempty"`
+	User                string        `yaml:"user"`
+	IdentityFile        string        `yaml:"identity_file,omitempty"`
+	Bootstrap           *SSHBootstrap `yaml:"bootstrap,omitempty"`
+	ManagedIdentityFile string        `yaml:"-"`
+}
+
+type SSHBootstrap struct {
+	PasswordEnv string `yaml:"password_env"`
+}
+
+func (s SSH) EffectiveIdentityFile() string {
+	if s.ManagedIdentityFile != "" {
+		return s.ManagedIdentityFile
+	}
+	return s.IdentityFile
 }
 
 type Control struct {
@@ -150,6 +164,14 @@ func (m *Manifest) Validate() error {
 		}
 		if !userPattern.MatchString(gateway.SSH.User) {
 			problems = append(problems, prefix+": ssh.user is invalid")
+		}
+		if gateway.SSH.Bootstrap != nil {
+			if gateway.SSH.IdentityFile != "" {
+				problems = append(problems, prefix+": ssh.identity_file and ssh.bootstrap are mutually exclusive")
+			}
+			if !environmentPattern.MatchString(gateway.SSH.Bootstrap.PasswordEnv) {
+				problems = append(problems, prefix+": ssh.bootstrap.password_env must be an environment variable name")
+			}
 		}
 		if !validPort(gateway.Control.Port) {
 			problems = append(problems, prefix+": control.port must be between 1 and 65535")

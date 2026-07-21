@@ -178,6 +178,9 @@ func loadDesiredForHome(path, home string) (*config.Manifest, *config.Resources,
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	if err := localstate.ResolveManagedIdentityFiles(home, manifest); err != nil {
+		return nil, nil, nil, err
+	}
 	return manifest, resources, touched, nil
 }
 
@@ -397,6 +400,9 @@ func deleteResources(ctx context.Context, file, resource string, cascade, purge 
 	}
 	current, err := localstate.LoadManagedManifests(home)
 	if err != nil {
+		return err
+	}
+	if err := localstate.ResolveManagedIdentityFiles(home, current); err != nil {
 		return err
 	}
 	remaining, touched, err := config.RemoveResources(current, refs, cascade)

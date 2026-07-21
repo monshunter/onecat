@@ -8,6 +8,8 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"os/exec"
 	"path"
 	"regexp"
@@ -18,6 +20,11 @@ import (
 )
 
 var stagePathPattern = regexp.MustCompile(`^/var/tmp/onecat-stage\.[A-Za-z0-9]+$`)
+
+const (
+	askPassModeEnv   = "ONECAT_INTERNAL_SSH_ASKPASS"
+	askPassSecretEnv = "ONECAT_INTERNAL_SSH_PASSWORD"
+)
 
 const discoveryScript = `set -eu
 
@@ -145,7 +152,16 @@ done
 `
 
 type Client struct {
-	Path string
+	Path        string
+	AskPassPath string
+}
+
+func WriteAskPassIfRequested(output io.Writer) bool {
+	if os.Getenv(askPassModeEnv) != "1" {
+		return false
+	}
+	fmt.Fprintln(output, os.Getenv(askPassSecretEnv))
+	return true
 }
 
 type Snapshot struct {
@@ -180,6 +196,9 @@ type UploadFile struct {
 }
 
 func (c Client) Discover(ctx context.Context, gateway config.Gateway, domains []string) (Snapshot, error) {
+	if err := validateSteadyStateSSH(gateway); err != nil {
+		return Snapshot{}, err
+	}
 	sshPath := c.Path
 	if sshPath == "" {
 		var err error
@@ -196,6 +215,7 @@ func (c Client) Discover(ctx context.Context, gateway config.Gateway, domains []
 	}
 
 	command := exec.CommandContext(ctx, sshPath, args...)
+	command.Env = sshEnvironment(gateway)
 	command.Stdin = strings.NewReader(discoveryScript)
 	var stderr bytes.Buffer
 	command.Stderr = &stderr
@@ -212,6 +232,9 @@ func (c Client) Discover(ctx context.Context, gateway config.Gateway, domains []
 }
 
 func (c Client) RunScript(ctx context.Context, gateway config.Gateway, privileged bool, script string, arguments ...string) (string, error) {
+	if err := validateSteadyStateSSH(gateway); err != nil {
+		return "", err
+	}
 	sshPath, err := c.sshPath()
 	if err != nil {
 		return "", err
@@ -221,6 +244,7 @@ func (c Client) RunScript(ctx context.Context, gateway config.Gateway, privilege
 		args = append(args, base64.StdEncoding.EncodeToString([]byte(argument)))
 	}
 	command := exec.CommandContext(ctx, sshPath, args...)
+	command.Env = sshEnvironment(gateway)
 	command.Stdin = strings.NewReader(script)
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
@@ -236,7 +260,43 @@ func (c Client) RunScript(ctx context.Context, gateway config.Gateway, privilege
 	return stdout.String(), nil
 }
 
+func (c Client) RunScriptWithPassword(ctx context.Context, gateway config.Gateway, password string, script string, arguments ...string) (string, error) {
+	sshPath, err := c.sshPath()
+	if err != nil {
+		return "", err
+	}
+	askPassPath := c.AskPassPath
+	if askPassPath == "" {
+		askPassPath, err = os.Executable()
+		if err != nil {
+			return "", fmt.Errorf("locate onecat askpass helper: %w", err)
+		}
+	}
+	args := passwordSSHArguments(gateway, "sh", "-s", "--")
+	for _, argument := range arguments {
+		args = append(args, base64.StdEncoding.EncodeToString([]byte(argument)))
+	}
+	command := exec.CommandContext(ctx, sshPath, args...)
+	command.Env = passwordSSHEnvironment(gateway, askPassPath, password)
+	command.Stdin = strings.NewReader(script)
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	command.Stdout = &stdout
+	command.Stderr = &stderr
+	if err := command.Run(); err != nil {
+		message := strings.TrimSpace(strings.Join([]string{stderr.String(), stdout.String()}, "\n"))
+		if message == "" {
+			message = err.Error()
+		}
+		return "", fmt.Errorf("SSH password bootstrap failed: %s", message)
+	}
+	return stdout.String(), nil
+}
+
 func (c Client) Upload(ctx context.Context, gateway config.Gateway, remoteDirectory string, files []UploadFile) error {
+	if err := validateSteadyStateSSH(gateway); err != nil {
+		return err
+	}
 	if !stagePathPattern.MatchString(remoteDirectory) {
 		return fmt.Errorf("refuse upload to invalid stage path %q", remoteDirectory)
 	}
@@ -249,6 +309,7 @@ func (c Client) Upload(ctx context.Context, gateway config.Gateway, remoteDirect
 		return err
 	}
 	command := exec.CommandContext(ctx, sshPath, sshArguments(gateway, false, "tar", "-xzf", "-", "-C", remoteDirectory)...)
+	command.Env = sshEnvironment(gateway)
 	command.Stdin = bytes.NewReader(archive)
 	var stderr bytes.Buffer
 	command.Stderr = &stderr
@@ -273,20 +334,77 @@ func (c Client) sshPath() (string, error) {
 	return sshPath, nil
 }
 
+func validateSteadyStateSSH(gateway config.Gateway) error {
+	if gateway.SSH.Bootstrap != nil && gateway.SSH.ManagedIdentityFile == "" {
+		return errors.New("managed SSH identity is not initialized; run onecat apply with the bootstrap password environment variable set")
+	}
+	return nil
+}
+
 func sshArguments(gateway config.Gateway, privileged bool, remoteCommand ...string) []string {
 	args := []string{
 		"-o", "BatchMode=yes",
 		"-o", "ConnectTimeout=10",
 		"-p", strconv.Itoa(gateway.SSH.Port),
 	}
-	if gateway.SSH.IdentityFile != "" {
-		args = append(args, "-i", gateway.SSH.IdentityFile)
+	if identityFile := gateway.SSH.EffectiveIdentityFile(); identityFile != "" {
+		args = append(args, "-o", "IdentitiesOnly=yes", "-i", identityFile)
 	}
 	args = append(args, gateway.SSH.User+"@"+gateway.SSH.Host)
 	if privileged && gateway.SSH.User != "root" {
 		args = append(args, "sudo", "-n")
 	}
 	return append(args, remoteCommand...)
+}
+
+func passwordSSHArguments(gateway config.Gateway, remoteCommand ...string) []string {
+	args := []string{
+		"-o", "BatchMode=no",
+		"-o", "ConnectTimeout=10",
+		"-o", "StrictHostKeyChecking=yes",
+		"-o", "PreferredAuthentications=password",
+		"-o", "PubkeyAuthentication=no",
+		"-o", "KbdInteractiveAuthentication=no",
+		"-o", "NumberOfPasswordPrompts=1",
+		"-p", strconv.Itoa(gateway.SSH.Port),
+		gateway.SSH.User + "@" + gateway.SSH.Host,
+	}
+	return append(args, remoteCommand...)
+}
+
+func sshEnvironment(gateway config.Gateway) []string {
+	passwordEnv := ""
+	if gateway.SSH.Bootstrap != nil {
+		passwordEnv = gateway.SSH.Bootstrap.PasswordEnv
+	}
+	return filteredEnvironment(passwordEnv, askPassModeEnv, askPassSecretEnv, "SSH_ASKPASS", "SSH_ASKPASS_REQUIRE")
+}
+
+func passwordSSHEnvironment(gateway config.Gateway, askPassPath, password string) []string {
+	environment := sshEnvironment(gateway)
+	return append(environment,
+		askPassModeEnv+"=1",
+		askPassSecretEnv+"="+password,
+		"SSH_ASKPASS="+askPassPath,
+		"SSH_ASKPASS_REQUIRE=force",
+	)
+}
+
+func filteredEnvironment(names ...string) []string {
+	blocked := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		if name != "" {
+			blocked[name] = struct{}{}
+		}
+	}
+	environment := make([]string, 0, len(os.Environ()))
+	for _, entry := range os.Environ() {
+		name, _, _ := strings.Cut(entry, "=")
+		if _, remove := blocked[name]; !remove {
+			environment = append(environment, entry)
+		}
+	}
+	return environment
 }
 
 func tarGzip(files []UploadFile) ([]byte, error) {

@@ -13,7 +13,7 @@ onecat delete -f route-web.yaml
 ## 当前支持范围
 
 - 客户端：macOS arm64。
-- 云服务器：Ubuntu x86_64、systemd、root 或免交互 sudo SSH 用户。
+- 云服务器：Ubuntu x86_64、systemd、root 或免交互 sudo SSH 用户；稳态使用 SSH key，可用本地环境变量提供一次性密码引导 Gateway 专用 key。
 - 公网协议：HTTP 自动跳转 HTTPS；支持普通 HTTP、WebSocket 和 SSE。
 - 控制链路：frpc 直接连接声明的公网 IP，可选本机 `/etc/hosts` 别名；不使用 route domain 或应用层代理。
 - DNS：用户自行维护 A/AAAA；OneCat 从云服务器网络向上发现 route domain 所属权威 zone 并验证记录，不使用 macOS 代理 fake-IP 结果。
@@ -22,7 +22,7 @@ onecat delete -f route-web.yaml
 - 删除：支持显式删除 route；gateway 有 route 时默认拒绝删除，必须显式 `--cascade`。
 - 健康检查：`success_statuses` 判断声明 path 的第一跳响应，不跟随应用自身的重定向。
 
-V1 不支持公开的非 HTTP TCP/UDP 服务，也不会修改 DNS、`/etc/hosts`、SSH key、`known_hosts` 或云安全组。
+V1 不支持公开的非 HTTP TCP/UDP 服务，也不会修改 DNS、`/etc/hosts`、`known_hosts` 或云安全组。只有显式声明 `ssh.bootstrap` 时，OneCat 才会在首次 apply 中管理带 Gateway owner 标记的远端 `authorized_keys` 行和本地专用 key；其他 SSH key 不受影响。
 普通 `apply` 和文件缺项都不会触发隐式删除，也不提供 `--prune`。
 
 ## 构建
@@ -52,6 +52,8 @@ spec:
     host: 203.0.113.10
     port: 22
     user: root
+    bootstrap:
+      password_env: ONECAT_EDGE_A_SSH_PASSWORD
   control:
     port: 7000
   public:
@@ -75,7 +77,9 @@ spec:
       - 200
 ```
 
-同一文件可包含多个 resource document，也可将 Gateway 和每条 Route 拆成独立文件。原有 `version: 1` 聚合 manifest 继续兼容，但现在同样采用 upsert 语义。示例中的 `203.0.113.10` 是文档保留地址，不能用于真实 apply。完整 contract 见 [V1 Spec](docs/spec/onecat-http-gateway-v1.md)。
+同一文件可包含多个 resource document，也可将 Gateway 和每条 Route 拆成独立文件。原有 `version: 1` 聚合 manifest 继续兼容，但现在同样采用 upsert 语义。示例中的 `203.0.113.10` 是文档保留地址，不能用于真实 apply。
+
+`bootstrap.password_env` 的值是环境变量名称，不是密码。OneCat 按名称从本地运行环境读取它；测试和普通命令不需要在命令前内联 `export`，只需确保启动 OneCat 的本地进程能够读取该变量。首次 apply 使用密码安装 `~/.onecat/.ssh/<gateway-id>/id_ed25519.pub`，随后立即用专用 key 复连验证。成功后可删除该环境变量，普通命令和每日 reconcile 都只使用专用 key。`bootstrap` 与 `identity_file` 互斥；两者都省略时使用系统 OpenSSH 默认 identity。完整 contract 见 [V1 Spec](docs/spec/onecat-http-gateway-v1.md)。
 
 ## 使用
 
@@ -143,9 +147,8 @@ route-only 变更只更新完整的 frpc route 集合并 reload Caddy，不重�
 macOS 状态位于：
 
 ```text
-~/Library/Application Support/OneCat/
+~/.onecat/
 ~/Library/LaunchAgents/dev.onecat.*.plist
-~/Library/Logs/OneCat/
 ```
 
 Ubuntu 上只写入 OneCat-owned 路径和 unit：
@@ -158,7 +161,7 @@ Ubuntu 上只写入 OneCat-owned 路径和 unit：
 /etc/systemd/system/onecat-caddy.service
 ```
 
-token、CA 私钥和 frps 私钥不会进入 manifest、Git、生成配置、命令参数或日志。Caddy 数据目录是持久状态，普通 apply、reload、服务重启和服务器重启都不会删除证书。
+Gateway 专用 SSH key、token、CA 私钥和 frps 私钥不会进入 manifest、Git、生成配置、命令参数或日志。日志位于 `~/.onecat/logs/`；Caddy 数据目录是持久状态，普通 apply、reload、服务重启和服务器重启都不会删除证书。
 
 OneCat 为每个 gateway 安装每日 reconcile LaunchAgent。内部 frps 证书有效期为 90 天，进入 30 天续期窗口后自动轮换；稳定 gateway CA 和 token 在普通 apply 中复用。
 
