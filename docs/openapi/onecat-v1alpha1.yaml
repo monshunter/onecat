@@ -1,0 +1,267 @@
+openapi: 3.1.0
+jsonSchemaDialect: https://json-schema.org/draft/2020-12/schema
+info:
+  title: OneCat resource schemas
+  version: v1alpha1
+  description: >-
+    OpenAPI schemas for the declarative Gateway and Route resource documents
+    accepted by OneCat. The CLI remains responsible for cross-resource and
+    environment-dependent validation.
+paths: {}
+
+components:
+  schemas:
+    Resource:
+      title: OneCat resource
+      oneOf:
+        - $ref: '#/components/schemas/Gateway'
+        - $ref: '#/components/schemas/Route'
+      discriminator:
+        propertyName: kind
+        mapping:
+          Gateway: '#/components/schemas/Gateway'
+          Route: '#/components/schemas/Route'
+
+    ObjectMeta:
+      type: object
+      additionalProperties: false
+      required:
+        - name
+      properties:
+        name:
+          $ref: '#/components/schemas/ResourceName'
+
+    ResourceName:
+      type: string
+      minLength: 1
+      maxLength: 63
+      pattern: '^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$'
+      description: Stable resource ID used by apply, delete, status, and logs.
+      examples:
+        - edge-a
+        - web
+
+    Gateway:
+      type: object
+      additionalProperties: false
+      required:
+        - apiVersion
+        - kind
+        - metadata
+        - spec
+      properties:
+        apiVersion:
+          type: string
+          const: onecat.dev/v1alpha1
+        kind:
+          type: string
+          const: Gateway
+        metadata:
+          $ref: '#/components/schemas/ObjectMeta'
+        spec:
+          $ref: '#/components/schemas/GatewaySpec'
+
+    GatewaySpec:
+      type: object
+      additionalProperties: false
+      required:
+        - ssh
+        - public
+        - platform
+      properties:
+        ssh:
+          $ref: '#/components/schemas/SSH'
+        control:
+          $ref: '#/components/schemas/Control'
+        public:
+          $ref: '#/components/schemas/PublicAddresses'
+        platform:
+          type: string
+          const: debian-systemd
+          description: V1 supports Ubuntu or Debian-family hosts managed by systemd.
+
+    SSH:
+      type: object
+      additionalProperties: false
+      required:
+        - host
+        - user
+      properties:
+        host:
+          $ref: '#/components/schemas/Host'
+        port:
+          $ref: '#/components/schemas/Port'
+          default: 22
+        user:
+          type: string
+          minLength: 1
+          pattern: '^[a-z_][a-z0-9_-]*$'
+          description: SSH user; non-root users must have non-interactive sudo.
+        identity_file:
+          type: string
+          minLength: 2
+          pattern: '^(?:/|~/).+'
+          description: >-
+            Existing local private-key path. It must be absolute or start with
+            ~/ and must resolve to a regular file when the CLI validates it.
+        bootstrap:
+          $ref: '#/components/schemas/SSHBootstrap'
+      not:
+        properties:
+          identity_file: {}
+          bootstrap: {}
+        required:
+          - identity_file
+          - bootstrap
+
+    SSHBootstrap:
+      type: object
+      additionalProperties: false
+      required:
+        - password_env
+      properties:
+        password_env:
+          type: string
+          pattern: '^[A-Za-z_][A-Za-z0-9_]*$'
+          description: >-
+            Name of the local environment variable containing the one-time
+            bootstrap password. The password itself must not appear here.
+
+    Control:
+      type: object
+      additionalProperties: false
+      properties:
+        address:
+          $ref: '#/components/schemas/Host'
+          description: >-
+            frpc connection address. An explicit IP must equal public.ipv4 or
+            public.ipv6; a hostname is resolved and checked by the CLI.
+        port:
+          $ref: '#/components/schemas/Port'
+          default: 7000
+
+    PublicAddresses:
+      type: object
+      additionalProperties: false
+      required:
+        - ipv4
+      properties:
+        ipv4:
+          type: string
+          format: ipv4
+          description: >-
+            Routable public IPv4 address. OneCat rejects private, loopback,
+            link-local, documentation, benchmarking, multicast, and reserved ranges.
+        ipv6:
+          type: string
+          format: ipv6
+          description: >-
+            Routable public IPv6 address. OneCat rejects loopback, unique-local,
+            link-local, documentation, multicast, and reserved ranges.
+
+    Route:
+      type: object
+      additionalProperties: false
+      required:
+        - apiVersion
+        - kind
+        - metadata
+        - spec
+      properties:
+        apiVersion:
+          type: string
+          const: onecat.dev/v1alpha1
+        kind:
+          type: string
+          const: Route
+        metadata:
+          $ref: '#/components/schemas/ObjectMeta'
+        spec:
+          $ref: '#/components/schemas/RouteSpec'
+
+    RouteSpec:
+      type: object
+      additionalProperties: false
+      required:
+        - gateway
+        - domains
+        - origin
+      properties:
+        gateway:
+          $ref: '#/components/schemas/ResourceName'
+          description: >-
+            Name of the owning Gateway. The referenced Gateway must exist in the
+            resource set or in OneCat's managed state.
+        domains:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/Domain'
+          description: >-
+            Explicit public domains owned by this Route. OneCat also enforces
+            uniqueness across all managed Routes.
+        origin:
+          $ref: '#/components/schemas/Origin'
+        health:
+          $ref: '#/components/schemas/Health'
+
+    Origin:
+      type: object
+      additionalProperties: false
+      required:
+        - host
+        - port
+      properties:
+        host:
+          type: string
+          enum:
+            - 127.0.0.1
+            - localhost
+          description: V1 origins are local HTTP services only.
+        port:
+          $ref: '#/components/schemas/Port'
+
+    Health:
+      type: object
+      additionalProperties: false
+      properties:
+        path:
+          type: string
+          minLength: 1
+          pattern: '^/'
+          default: /
+          description: First-hop HTTP path used by origin, tunnel, and HTTPS checks.
+        success_statuses:
+          type: array
+          uniqueItems: true
+          items:
+            type: integer
+            minimum: 100
+            maximum: 599
+          description: >-
+            Accepted first-hop HTTP statuses. When omitted, OneCat accepts every
+            status from 200 through 399 inclusive.
+
+    Port:
+      type: integer
+      minimum: 1
+      maximum: 65535
+
+    Host:
+      type: string
+      minLength: 1
+      maxLength: 253
+      description: IP address or lowercase hostname; unspecified IPs are rejected.
+      anyOf:
+        - format: ipv4
+        - format: ipv6
+        - pattern: '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$'
+
+    Domain:
+      type: string
+      minLength: 3
+      maxLength: 253
+      pattern: '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$'
+      description: >-
+        Lowercase non-wildcard domain without scheme, port, path, or trailing dot.
