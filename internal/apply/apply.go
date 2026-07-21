@@ -95,7 +95,7 @@ func New(output io.Writer) *Runner {
 	return &Runner{Output: output, Now: time.Now}
 }
 
-func (r *Runner) Apply(ctx context.Context, manifest *config.Manifest, timeout time.Duration) error {
+func (r *Runner) Apply(ctx context.Context, manifest *config.Manifest, timeout time.Duration, targets []config.ResourceRef) error {
 	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
 		return fmt.Errorf("apply currently supports darwin/arm64, running on %s/%s", runtime.GOOS, runtime.GOARCH)
 	}
@@ -105,10 +105,11 @@ func (r *Runner) Apply(ctx context.Context, manifest *config.Manifest, timeout t
 		return err
 	}
 
+	verificationManifest := selectApplyTargets(manifest, targets)
 	inspector := discovery.New(r.SSH)
-	initial := inspector.Inspect(applyContext, manifest)
+	initial := inspector.Inspect(applyContext, verificationManifest)
 	for _, gatewayID := range manifest.GatewayIDs() {
-		if err := validatePreflight(manifest, gatewayID, initial); err != nil {
+		if err := validatePreflight(verificationManifest, gatewayID, initial); err != nil {
 			return err
 		}
 	}
@@ -118,14 +119,14 @@ func (r *Runner) Apply(ctx context.Context, manifest *config.Manifest, timeout t
 		if err != nil {
 			return err
 		}
-		if err := r.applyGateway(applyContext, manifest, managedManifest, gatewayID, initial.Gateways[gatewayID]); err != nil {
+		if err := r.applyGateway(applyContext, manifest, verificationManifest, managedManifest, gatewayID, initial.Gateways[gatewayID], targets); err != nil {
 			return fmt.Errorf("apply gateway/%s: %w", gatewayID, err)
 		}
 	}
 	return nil
 }
 
-func (r *Runner) applyGateway(ctx context.Context, manifest *config.Manifest, manifestBytes []byte, gatewayID string, initial discovery.GatewayResult) error {
+func (r *Runner) applyGateway(ctx context.Context, manifest, verificationManifest *config.Manifest, manifestBytes []byte, gatewayID string, initial discovery.GatewayResult, targets []config.ResourceRef) error {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return fmt.Errorf("resolve home directory: %w", err)
@@ -186,9 +187,10 @@ func (r *Runner) applyGateway(ctx context.Context, manifest *config.Manifest, ma
 	maintenanceChanged := !localMatches(maintenanceFiles) || !launchAgentLoaded("dev.onecat.reconcile."+gatewayID)
 	localChanged := clientChanged || maintenanceChanged
 	if !remoteChanged && !localChanged {
-		if err := r.verifyRunning(ctx, manifest, gatewayID, paths, material.CACertificate); err == nil {
+		if err := r.verifyRunning(ctx, verificationManifest, gatewayID, paths, material.CACertificate); err == nil {
 			fmt.Fprintf(r.Output, "gateway/%s              unchanged\n", gatewayID)
 			fmt.Fprintf(r.Output, "client/%s               unchanged\n", gatewayID)
+			writeReadyRoutes(r.Output, manifest, gatewayID, targets)
 			fmt.Fprintln(r.Output, "Applied: 0 changed")
 			fmt.Fprintln(r.Output, "Result: READY")
 			return nil
@@ -269,7 +271,7 @@ func (r *Runner) applyGateway(ctx context.Context, manifest *config.Manifest, ma
 			_ = rollbackLocal()
 		}
 	}()
-	if err := waitForTunnel(ctx, r.SSH, manifest, gatewayID); err != nil {
+	if err := waitForTunnel(ctx, r.SSH, verificationManifest, gatewayID); err != nil {
 		return err
 	}
 
@@ -291,7 +293,7 @@ func (r *Runner) applyGateway(ctx context.Context, manifest *config.Manifest, ma
 		}
 		remoteRouteRollbackNeeded = true
 	}
-	if err := waitForPublicHTTPS(ctx, manifest, gatewayID); err != nil {
+	if err := waitForPublicHTTPS(ctx, verificationManifest, gatewayID); err != nil {
 		return err
 	}
 	if err := installReconcileAgent(ctx, gatewayID, paths, bundle.OneCatBinary, bundle.Manifest, bundle.Reconcile); err != nil {
@@ -320,14 +322,47 @@ func (r *Runner) applyGateway(ctx context.Context, manifest *config.Manifest, ma
 	} else {
 		fmt.Fprintf(r.Output, "client/%s               unchanged\n", gatewayID)
 	}
-	for _, routeID := range manifest.RouteIDs() {
-		if manifest.Routes[routeID].Gateway == gatewayID {
-			fmt.Fprintf(r.Output, "route/%s                 ready\n", routeID)
-		}
-	}
+	writeReadyRoutes(r.Output, manifest, gatewayID, targets)
 	fmt.Fprintf(r.Output, "Applied: %d changed\n", changed)
 	fmt.Fprintln(r.Output, "Result: READY")
 	return nil
+}
+
+func writeReadyRoutes(output io.Writer, manifest *config.Manifest, gatewayID string, targets []config.ResourceRef) {
+	if targets == nil {
+		for _, routeID := range manifest.RouteIDs() {
+			if manifest.Routes[routeID].Gateway == gatewayID {
+				fmt.Fprintf(output, "route/%s                 ready\n", routeID)
+			}
+		}
+		return
+	}
+	for _, target := range targets {
+		route, exists := manifest.Routes[target.Name]
+		if target.Kind == "Route" && exists && route.Gateway == gatewayID {
+			fmt.Fprintf(output, "route/%s                 ready\n", target.Name)
+		}
+	}
+}
+
+func selectApplyTargets(manifest *config.Manifest, targets []config.ResourceRef) *config.Manifest {
+	if targets == nil {
+		return manifest
+	}
+	selected := &config.Manifest{
+		Version:  manifest.Version,
+		Gateways: make(map[string]config.Gateway, len(manifest.Gateways)),
+		Routes:   make(map[string]config.Route),
+	}
+	for gatewayID, gateway := range manifest.Gateways {
+		selected.Gateways[gatewayID] = gateway
+	}
+	for _, target := range targets {
+		if route, exists := manifest.Routes[target.Name]; target.Kind == "Route" && exists {
+			selected.Routes[target.Name] = route
+		}
+	}
+	return selected
 }
 
 func (r *Runner) buildBundle(ctx context.Context, manifest *config.Manifest, manifestBytes []byte, gatewayID string, paths localstate.Paths, workDirectory string) (desiredBundle, pki.Material, []byte, error) {

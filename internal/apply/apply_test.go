@@ -1,6 +1,7 @@
 package apply
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 	"time"
@@ -9,6 +10,44 @@ import (
 	"github.com/monshunter/onecat/internal/discovery"
 	"github.com/monshunter/onecat/internal/remote"
 )
+
+func TestWriteReadyRoutesOnlyIncludesApplyTargets(t *testing.T) {
+	manifest := preflightManifest()
+	manifest.Routes["existing"] = config.Route{Gateway: "edge-a"}
+	manifest.Routes["other-gateway"] = config.Route{Gateway: "edge-b"}
+	targets := []config.ResourceRef{
+		{Kind: "Route", Name: "web"},
+		{Kind: "Gateway", Name: "edge-a"},
+		{Kind: "Route", Name: "other-gateway"},
+	}
+
+	var output bytes.Buffer
+	writeReadyRoutes(&output, manifest, "edge-a", targets)
+
+	if output.String() != "route/web                 ready\n" {
+		t.Fatalf("writeReadyRoutes() = %q", output.String())
+	}
+}
+
+func TestSelectApplyTargetsExcludesUnrelatedManagedRoutesFromVerification(t *testing.T) {
+	manifest := preflightManifest()
+	manifest.Routes["monshunter-ferry"] = config.Route{
+		Gateway: "edge-a",
+		Origin:  config.Origin{Host: "127.0.0.1", Port: 8080},
+	}
+
+	selected := selectApplyTargets(manifest, []config.ResourceRef{{Kind: "Route", Name: "web"}})
+
+	if len(selected.Gateways) != 1 || len(selected.Routes) != 1 {
+		t.Fatalf("selected manifest has %d gateway(s), %d route(s)", len(selected.Gateways), len(selected.Routes))
+	}
+	if _, exists := selected.Routes["web"]; !exists {
+		t.Fatal("target route web is missing")
+	}
+	if _, exists := selected.Routes["monshunter-ferry"]; exists {
+		t.Fatal("unrelated managed route monshunter-ferry was selected for verification")
+	}
+}
 
 func TestValidatePreflightRejectsUnownedExistingComponents(t *testing.T) {
 	manifest := preflightManifest()

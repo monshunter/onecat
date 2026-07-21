@@ -50,13 +50,13 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, version s
 		if code >= 0 {
 			return code
 		}
-		manifest, _, touched, err := loadDesired(path)
+		manifest, resources, touched, err := loadDesired(path)
 		if err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
 		runner := applycmd.New(stdout)
-		if err := runner.Apply(ctx, config.SelectGateways(manifest, touched), timeout); err != nil {
+		if err := runner.Apply(ctx, config.SelectGateways(manifest, touched), timeout, resources.Refs()); err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
@@ -420,7 +420,7 @@ func deleteResources(ctx context.Context, file, resource string, cascade, purge 
 		}
 	}
 	if len(reconcileGatewayIDs) > 0 {
-		if err := runner.Apply(ctx, config.SelectGateways(remaining, reconcileGatewayIDs), timeout); err != nil {
+		if err := runner.Apply(ctx, config.SelectGateways(remaining, reconcileGatewayIDs), timeout, nil); err != nil {
 			return err
 		}
 	}
